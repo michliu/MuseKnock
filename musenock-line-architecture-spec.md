@@ -1,0 +1,438 @@
+# MuseKnock LINE 架構設計文件（v2 修訂草案）
+
+以 MuseKnock 為底座 fork，在其 inbound 之上新增「等待 Muse 回答並回傳 LINE」的回覆層、主動通知用的 MCP 發送工具、指令路由器與群組白名單，達成 LINE 與 Muse side chat 的雙向對話、群組連動與主動通知。本文件是實作規格：先讀第 0～2 節確認範圍與定版決策，再照第 13 節的檔案異動地圖與第 14 節的實作順序逐項完成，最後用第 15 節逐項驗收。
+
+## 0. v2 修訂紀錄
+
+v1 原文保存在 `musenock-line-architecture-spec.v1.md`。v2 依據實際閱讀上游原始碼（`Code-Hex/MuseKnock` @ `bd3e360`）與 `facebookincubator/muse-gadget-sdk` Linux 參考實作修訂。標示【待確認】的數值或做法是提案，確認後移除標記即成定版。
+
+| # | 修訂 | 原因 |
+|---|---|---|
+| 1 | 一般回覆改由 Worker 訂閱 side chat、等待 Muse 回答完成後回傳 LINE（第 8.1 節）；MCP 發送工具只用於主動通知 | 上游只會送出、不讀回覆；SDK 的 `/chat/subscribe` 串流可讀取回答 |
+| 2 | 圖片轉發改為定案可行，上限改為 2 MiB，經 `/chat/stream` 的 `items` 傳送 | SDK `send_image` 已證實協定支援 |
+| 3 | Push 計數改為獨立的月份計數表，並新增 Push 佇列表 | v1 把全域月計數放在逐事件的 `delivery_state`，無法累加；達上限後的排隊無處存放 |
+| 4 | 群組 Push 依群組人數計數 | LINE 對群組推播以成員數計算訊息則數 |
+| 5 | 群組內指令攔截排在白名單與 `@Muse` 檢查之前 | v1 順序會讓 `/allow-group` 永遠執行不到 |
+| 6 | 新增擁有者設定 `LINE_OWNER_USER_ID` | v1 反覆提到「擁有者」但未定義如何設定 |
+| 7 | MCP 工具的 `to` 只允許擁有者與已許可群組 | v1 未限制，可對任意對象推播 |
+| 8 | 尾標規則、Muse 轉交文字格式、主動通知的月份歸屬明確化 | v1 未定義 |
+| 9 | Secrets 名稱對齊上游（`MCP_TOKEN`、`MCP_RECOVERY_TOKEN`） | v1 寫 `MCP_READ_TOKEN`，上游不存在 |
+| 10 | 上游異動檔案由 4 個擴充為 7 個；新增 Phase 0.5 協定驗證 | 圖片 `items`、回覆訂閱、多目的地都必須碰上游檔案 |
+
+## 1. 文件目的與使用方式
+
+- 底座是上游 MuseKnock，不從零重寫。先 fork 上游，再在 fork 上新增本文件標示為「新增」的部分。
+- 本文件未寫到的行為，沿用上游既有實作，不要自行改動上游邏輯。
+- 與本文件衝突的臨時想法，以本文件的定版決策為準；要改定版，先改本文件再改程式。
+- 完成判定只認第 15.2 節驗收清單逐項通過，不認「應該可以」。
+
+給 Claude Code 的開工指令，可直接貼入專案根目錄的 `CLAUDE.md` 或對話開頭：
+
+```text
+Read musenock-line-architecture-spec.md in full before writing any code.
+Fork MuseKnock as the base. Do not rewrite upstream modules listed as "reuse".
+Implement only the modules, routes, tools and data model defined in this spec,
+in the phase order of section 14. After each phase, run the matching checks
+in section 15.2 and report which items pass.
+```
+
+## 2. 已定版決策
+
+| 決策 | 定版內容 |
+|---|---|
+| Push 每月上限 | 自設上限 `PUSH_MONTHLY_CAP = 180`；LINE 台灣免費方案硬上限為每月 200 則，保留 20 則緩衝 |
+| 群組圖片 | 一律不轉發。只有 1 對 1 且 2 MiB 內才轉給 Muse；群組圖片直接忽略 |
+| 回覆路徑 | 一般回覆由 Worker 訂閱 side chat 等待 Muse 回答；MCP 發送工具只供主動通知 |
+
+Push 達上限時的行為：停止 Push、主動通知排隊等下個月、Reply 不受影響照常運作，並在對應的 Muse side chat 留一筆「本月 Push 已滿」紀錄，不得靜默丟棄訊息。
+
+其餘關鍵數字：Reply 判定門檻 50 秒、單則文字上限 5,000 字、單次回覆最多 5 則、圖片上限 2 MiB（2,097,152 bytes）、設定連結有效期 10 分鐘且一次性使用、等待 Muse 回答最長 300 秒【待確認】。
+
+## 3. 系統架構總覽
+
+只有 Cloudflare Workers 同時接觸 LINE 與 Muse 兩端。LINE 的 token 只存在 Workers Secrets，Muse 端只透過 MCP 工具傳 `to` 與內容，不持有、也看不到任何 LINE 憑證。所有狀態集中在 Durable Objects，不另設外部資料庫。
+
+```mermaid
+flowchart LR
+    U[LINE 使用者 / 群組] -->|Webhook| W[Cloudflare Workers<br/>Hono + TypeScript]
+    W -->|驗簽 / 路由 / 指令攔截| DO[Durable Object / SQLite<br/>上游 inbox + 新增 LINE 表]
+    DO -->|1. 訂閱 side chat<br/>2. POST /chat/stream 文字或圖片| M[Muse side chat]
+    M -->|NDJSON 事件串流<br/>回答與 line-ui 區塊| DO
+    M -->|MCP 工具呼叫<br/>僅主動通知| W
+    DO -->|Reply ≤ 50 秒 / Push > 50 秒| L[LINE Messaging API]
+    W -->|Push| L
+    L --> U
+```
+
+技術堆疊沿用上游：Cloudflare Workers、Hono、TypeScript、Zod、`@modelcontextprotocol/sdk`、Durable Objects / SQLite、Workers Observability。接 Muse 的方式沿用上游做法，照 `facebookincubator/muse-gadget-sdk` 協定經 Muse Link（Noise over WebSocket）收發；不串接 Claude API，本架構的模型端就是 Muse。
+
+## 4. 上游重用與新增範圍
+
+### 4.1 直接沿用上游，不重寫
+
+- Webhook 驗簽、LINE 事件解析、`unsend` 撤回處理、inbox 排隊與投遞、以 `webhookEventId` 去重
+- MCP 伺服器骨架與 admin / read / recovery 角色分權
+- 瀏覽器設定連結流程（密碼、一次性密碼、雙因素驗證）與 SDK token 自動更新
+- Muse Link 連線、Noise 握手、side chat 存在檢查（`src/link/*`）
+- 投遞斷路器 `CIRCUIT_BREAKER`
+- side chat 註冊表（上游 `side_chats` 表與設定頁）
+- 上游既有工具：`get_setup_status`、`list_sources`、`list_side_chats`、`get_delivery_status`、`get_delivery_breaker`、`rearm_delivery_breaker`，以及 admin 的 `create_settings_link`、`create_browser_setup_link`、`begin_muse_pairing`、`send_test_notification`
+
+> [!NOTE]
+> 上游的 side chat 訂閱只用於「檢查 side chat 是否存在」，連上即取消，不讀取任何回答。讀取 Muse 回答是本 fork 新增的功能（第 4.2 節）。
+
+### 4.2 Fork 新增，上游沒有
+
+- 回覆層：投遞前先訂閱 side chat，送出後組合 Muse 的回答事件，判定回答完成後交給發送層
+- 發送層：保留並使用 `replyToken`、Reply / Push 判定、Push 月計數與佇列、長文切段、尾標
+- 三個 MCP 主動通知工具：`send_line_message`、`send_line_cards`、`send_line_location`
+- 指令路由器：五個斜線指令在 Worker 端攔截處理
+- 群組支援：白名單、`@Muse` 觸發、每群組綁一個 side chat、發言者顯示名
+- 多目的地：依 LINE 來源（使用者 / 群組）選擇 side chat，取代上游單一全域目的地
+- 圖片轉發（僅 1 對 1）：`/chat/stream` 本體加入 `items`
+- 豐富 UI 轉換：回答中的 `line-ui` 區塊轉 Flex Message、Location、Quick Reply
+- Loading Animation 呼叫
+
+> [!WARNING]
+> 上游 `src/providers/line.ts` 的事件 schema 未包含 `replyToken`，未列欄位會在解析時被捨棄。上游也把整個事件 `JSON.stringify` 後當成通知文字。Phase 1 第一件事就是補上 `replyToken` 欄位，並改為輸出第 7.2 節的轉交格式。
+
+## 5. 模組分工
+
+| 模組 | 職責 | 關鍵技術 |
+|---|---|---|
+| LINE Webhook 入口 | 驗簽、立即回 200、解析事件、丟棄非目標事件 | Hono、Zod、HMAC-SHA256、`LINE_CHANNEL_SECRET` |
+| 路由器 | 指令攔截、擁有者判定、群組白名單與 `@Muse` 判定、選擇目的地 side chat | `LINE_OWNER_USER_ID`、`bindings`、`allowed_groups` |
+| Muse 連結層 | 送出文字與圖片、訂閱 side chat 讀回答、token 自動更新 | Muse Link、`/chat/stream`、`/chat/subscribe` |
+| 回覆層 | 回答事件組合與完成判定、`line-ui` 抽取 | 移植 SDK `muse_turn.py` 的判定邏輯 |
+| 發送層 | Reply 優先、逾時改 Push、長文切段、尾標、計數與佇列 | `LINE_CHANNEL_ACCESS_TOKEN`、Reply / Push API |
+| 豐富 UI 層 | `line-ui` 區塊轉 Flex、Location、Quick Reply | 共用於回覆層與 MCP 工具 |
+| 設定與維運 | side chat 註冊、設定頁、log 觀測 | 上游設定路由、Workers Observability |
+
+## 6. 路由與外部 API
+
+### 6.1 Worker 路由
+
+| 路由 | 用途 | 規則 |
+|---|---|---|
+| `POST /v1/hooks/line` | LINE Webhook 入口 | 驗 `X-Line-Signature`；body 大小上限沿用上游；以 `webhookEventId` 去重；`unsend` 事件刪除已排隊的對應文字 |
+| `POST /v1/hooks/custom` | 通用 webhook | 以 `HOOK_TOKEN` 做 Bearer 驗證 |
+| `POST /mcp` | Muse 連接器 | 路徑必須帶 `/mcp` 後綴；admin 才能呼叫發送工具，read 只能查狀態 |
+| `GET/POST /v1/setup/*` | 瀏覽器設定 | 設定連結一次性使用、10 分鐘有效 |
+
+### 6.2 LINE Messaging API
+
+| 端點 | 用途 | 規則 |
+|---|---|---|
+| `POST https://api.line.me/v2/bot/message/reply` | 回覆訊息 | 免費；單次使用；一次最多 5 個 message 物件 |
+| `POST https://api.line.me/v2/bot/message/push` | 主動推播 | 計費並計入月額度；`to` 為 userId、groupId 或 roomId |
+| `POST https://api.line.me/v2/bot/chat/loading/start` | 輸入中動畫 | 僅 1 對 1；`loadingSeconds` 取 5 的倍數、最大 60 |
+| `GET https://api-data.line.me/v2/bot/message/{id}/content` | 取回使用者圖片 | 僅 1 對 1；超過 2 MiB 不轉圖 |
+| `GET https://api.line.me/v2/bot/group/{groupId}/member/{userId}` | 群組發言者顯示名 | 群組訊息轉給 Muse 前呼叫 |
+| `GET https://api.line.me/v2/bot/group/{groupId}/members/count` | 群組人數 | 對群組 Push 前呼叫，用於計數（第 8.2 節） |
+
+補充：LINE 官方規定 `replyToken` 須在收到 webhook 後一分鐘內使用且只能用一次。本架構的 50 秒是設計值，預留緩衝，程式與文件都不得寫成官方限制。各端點的細節（Content API 主機名、`loadingSeconds` 允許值、群組計數方式）實作前須以 LINE 官方文件再確認一次。
+
+### 6.3 Muse 協定（Muse Link 上的 HTTP 請求）
+
+| 請求 | 用途 | 規則 |
+|---|---|---|
+| `POST /chat/subscribe` `{"session_id"}` | 讀取該 side chat 的 NDJSON 事件串流 | 只保留 `type == "event"` 的行；單一事件上限 256 KiB |
+| `POST /chat/stream` 文字 | 送出使用者訊息 | 本體 `{message, output_modality:"text", device_id, session_id}` |
+| `POST /chat/stream` 圖片 | 送出圖片 | 本體加 `items: [{type:"text",text}, {type:"image",mime_type,data_base64}]`；有 `items` 時 Muse 只讀 `items`，文字必須另列一項；格式 JPEG / PNG / GIF / WebP；≤ 2 MiB |
+
+回答事件：`delta.message_start`、`delta.text_append`、`delta.message_done`、`message.assistant`。完成判定照 SDK `linux/src/musegadget/muse_turn.py` 移植，不自行發明。
+
+## 7. 進站流程：LINE 到 Muse
+
+### 7.1 步驟
+
+1. LINE 送出 webhook，Worker 先驗 `X-Line-Signature`；驗簽失敗回 401，不進佇列。
+2. 驗簽通過立即回 200，其餘工作非同步執行。記下 `received_at`（epoch ms）與 `replyToken`。
+3. **指令攔截（先於群組閘門）**：文字以 `/` 開頭，且 `source.userId == LINE_OWNER_USER_ID`，就交給指令路由器（第 9 節），結束。非擁有者的 `/` 訊息直接丟棄。
+4. 來源判定：
+   - 1 對 1：`source.userId` 必須等於 `LINE_OWNER_USER_ID`，否則忽略。
+   - 群組 / 多人聊天：`allowed_groups` 有紀錄，且訊息提及 `@Muse` 或 `@Bot`，兩者都成立才繼續。提及判定優先用 LINE 事件的 `mention` 欄位，比對 bot 自身 userId；文字比對只作備援。
+5. 群組文字訊息先呼叫 Group Member Profile API 取得發言者顯示名。
+6. 圖片事件僅限 1 對 1。群組圖片直接忽略，不呼叫 Content API、不轉 Muse、不顯示 Loading Animation。
+7. 1 對 1 先呼叫 Loading Animation（`loadingSeconds = 60`），再排入 inbox。目的地查 `bindings`，查不到時用 `is_default = 1` 的 side chat。
+
+### 7.2 轉交給 Muse 的文字格式
+
+```text
+[LINE 1對1] 
+{使用者原文}
+```
+
+```text
+[LINE 群組 {群組名稱或 groupId 末 6 碼}] {發言者顯示名}：
+{使用者原文}
+```
+
+- 不再轉交原始事件 JSON。
+- 不附回覆指示，Muse 直接用一般文字回答即可；回答由 Worker 讀取並送回 LINE。
+- 第一次綁定新的 side chat 時，Worker 另送一則說明訊息，告訴 Muse 可在回答中使用 `line-ui` 區塊（格式見第 8.4 節）。
+
+### 7.3 圖片
+
+- 投遞時才向 Content API 取圖，不在 Durable Object 中保存圖片本體。
+- 回應的 `Content-Length` 或實際讀取位元組數超過 2,097,152：不轉圖，改送文字「[LINE 1對1] 使用者傳了一張超過 2 MiB 的圖片，未轉交。」
+- MIME 不在 JPEG / PNG / GIF / WebP 內：同樣改送文字說明。
+- 圖片附帶的文字項目固定為「[LINE 1對1] 使用者傳了一張圖片」。
+
+## 8. 出站流程：Muse 到 LINE
+
+### 8.1 回覆層：等待 Muse 回答
+
+每一則轉交給 Muse 的訊息，投遞時依序：
+
+1. 開啟 Muse Link，對目的地 side chat 發出 `/chat/subscribe`，確認訂閱已被接受。
+2. 送出 `/chat/stream`（文字或圖片）。
+3. 讀取事件串流，依 `muse_turn.py` 規則組合回答；回答完成後關閉連線。
+4. 最長等待 300 秒【待確認】。逾時仍未完成：已收到的部分照送，最後一則註明「（回答未完成）」；完全沒收到則不送任何東西，只記 log。
+5. 完成時間減 `received_at`：
+   - ≤ 50 秒，且 `replyToken` 未使用：走 Reply，尾標 `[Reply]`。
+   - 否則走 Push，尾標 `[Push N/180]`，`N` 為送出後的當月累計值。
+
+同一 side chat 的回答以訂閱開始後的第一個 assistant 回答為準。同一來源有多則訊息排隊時，依上游 inbox 順序逐則處理，前一則回答完成才送下一則，避免回答對錯訊息。
+
+> [!IMPORTANT]
+> Durable Object 在等待回答期間要維持一條對外 WebSocket，最長 300 秒。Cloudflare 對此的計費與逐出行為須在 Phase 0.5 實測確認。
+
+### 8.2 Push 計數、上限與佇列
+
+- 計數存在 `push_counter` 表，以 Asia/Taipei 的自然月（`YYYY-MM`）為鍵。跨月時查無該月紀錄即視為 0，不另開排程。
+- 月份以**實際送出 Push 的時間**判定，回覆與主動通知都一樣。
+- 每次 Push 的計數增量：對使用者為 1；對群組 / 多人聊天為成員數（呼叫成員數 API）。一次 Push 內有多個 message 物件，仍依收件人數計算。【待確認：依 LINE 官方文件核實】
+- 送出前檢查 `used + 增量 ≤ 180`，不成立就不送：
+  - 回覆情境：在對應 side chat 留一筆「本月 Push 已滿，此回答未送達 LINE」，原文不重送。
+  - 主動通知：寫入 `push_queue`，下個月第一次觸發計數檢查時依序補送。同時在 side chat 留一筆「本月 Push 已滿，已排入下月佇列」。
+- Reply 不計數，不受上限影響。
+- 200 則是 LINE 台灣免費方案的硬上限，只作背景知識；程式只判斷自設的 180。
+
+### 8.3 長文切段與尾標
+
+- 單則上限 5,000 字（以 UTF-16 code unit 計，與 LINE 一致），尾標也算在內。
+- 超過即切段，一次最多 5 個 message 物件。第 6 則起直接截斷，並在第 5 則結尾註明「（內容過長，未送完）」。
+- 切段優先在段落邊界，其次換行邊界；不得切斷 `line-ui` 區塊與 URL。
+- 尾標只加在最後一個文字 message 的結尾，前面空一行。最後一個 message 不是文字（Flex、Location）時，另加一個只含尾標的文字 message；這則也算在 5 則上限內，已滿 5 則就把尾標併入最後一個文字 message。
+- 主動通知的 Push 同樣加尾標。
+
+### 8.4 豐富 UI 轉換
+
+Muse 回答中以下列格式標記豐富 UI：
+
+````text
+```line-ui
+{"type":"cards","cards":[...]}
+```
+````
+
+`type` 可為 `cards`、`location`、`quickReply`，欄位與第 10 節的工具參數相同（不含 `to`）。回覆層抽出區塊、轉成 Flex / Location / Quick Reply，其餘文字照第 8.3 節處理；區塊 JSON 解析失敗時，整段當純文字送出。轉換後的訊息同樣受 Reply / Push 判定約束。
+
+## 9. 指令
+
+指令在 Worker 端攔截，不送進 Muse，全部僅擁有者可用，一律走免費 Reply。攔截時機在群組白名單與 `@Muse` 檢查之前（第 7.1 節步驟 3），所以在未許可的群組中也能使用。
+
+| 指令 | 行為 |
+|---|---|
+| `/chat` | 列出已註冊的 side chat，附 Quick Reply 一鍵切換 |
+| `/chat <編號／標籤／URL>` | 切換「目前所在聊天」綁定的 side chat；給 URL 時先以上游驗證流程確認 side chat 存在再註冊 |
+| `/allow-group` | 許可目前所在群組，寫入 `allowed_groups`；在 1 對 1 中使用則回覆「請在群組中使用」 |
+| `/disallow-group` | 移除目前所在群組的白名單紀錄，立即生效 |
+| `/help` | 回覆指令一覽 |
+
+非擁有者送出任何指令一律忽略，不回覆、不報錯。
+
+## 10. MCP 工具（主動通知）
+
+主動通知是反方向流程：Muse 在 side chat 中呼叫下列工具。三個工具皆為 admin 角色限定，read 角色呼叫應被拒絕。工具一律走 Push，計數與上限照第 8.2 節。
+
+`to` 驗證：只允許 `LINE_OWNER_USER_ID` 或 `allowed_groups` 中的 groupId，其他一律拒絕，錯誤訊息不透露白名單內容。
+
+### 10.1 `send_line_message`
+
+```ts
+{
+  to: string,          // 擁有者 userId 或已許可的 groupId
+  text: string,        // 1–5000 字；超過由發送層切段
+  quickReply?: { label: string, text: string }[]   // 最多 13 項
+}
+```
+
+### 10.2 `send_line_cards`
+
+```ts
+{
+  to: string,
+  cards: {             // 1–10 張；多於 1 張時轉成 carousel
+    title: string,
+    description?: string,
+    imageUrl?: string, // 必須是 https
+    actions: { type: 'message' | 'uri', label: string, value: string }[]
+  }[],
+  quickReply?: { label: string, text: string }[]
+}
+```
+
+（v1 把 `quickReply` 放在每張卡片內，但 LINE 的 Quick Reply 屬於整個 message，v2 改到最外層。）
+
+### 10.3 `send_line_location`
+
+```ts
+{
+  to: string,
+  title: string,
+  address: string,
+  latitude: number,
+  longitude: number
+}
+```
+
+### 10.4 發送函式
+
+回覆層與 MCP 工具共用 `src/line/send.ts`：輸入「收件人、message 物件陣列、可選的 replyToken 與 received_at」，內部完成切段、尾標、Reply / Push 判定、計數與佇列，不得有繞過計數器的發送路徑。
+
+## 11. 資料模型
+
+狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列五張表。不存對話全文、不存圖片本體。
+
+```sql
+CREATE TABLE line_bindings (
+  line_id      TEXT PRIMARY KEY,  -- U… / C… / R…
+  line_type    TEXT NOT NULL,     -- user / group / room
+  side_chat_id TEXT NOT NULL,     -- 對應上游 side_chats 的 session id
+  label        TEXT,
+  is_default   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE line_allowed_groups (
+  group_id   TEXT PRIMARY KEY,
+  allowed_by TEXT NOT NULL,
+  allowed_at INTEGER NOT NULL     -- epoch ms
+);
+
+CREATE TABLE line_delivery_state (
+  webhook_event_id TEXT PRIMARY KEY,
+  line_id          TEXT NOT NULL,  -- 回覆對象
+  reply_token      TEXT,
+  received_at      INTEGER NOT NULL,
+  reply_used       INTEGER NOT NULL DEFAULT 0,
+  finished_at      INTEGER,
+  outcome          TEXT            -- reply / push / cap_reached / timeout / no_answer
+);
+
+CREATE TABLE line_push_counter (
+  month   TEXT PRIMARY KEY,        -- 'YYYY-MM'，Asia/Taipei
+  used    INTEGER NOT NULL DEFAULT 0,
+  last_push_at INTEGER
+);
+
+CREATE TABLE line_push_queue (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  line_id    TEXT NOT NULL,
+  messages   TEXT NOT NULL,        -- 已轉換好的 LINE message 物件 JSON
+  queued_at  INTEGER NOT NULL
+);
+```
+
+`line_delivery_state` 保留 7 天後清除，與上游撤回紀錄的保留期一致。表名加 `line_` 前綴，避免與上游表衝突。
+
+## 12. 設定、安全與上限
+
+### 12.1 Secrets 與變數
+
+只放 Cloudflare Workers Secrets，不寫入程式碼、對話或 repo：
+
+| 名稱 | 種類 | 用途 |
+|---|---|---|
+| `LINE_CHANNEL_SECRET` | Secret | Webhook 驗簽（上游已有） |
+| `LINE_CHANNEL_ACCESS_TOKEN` | Secret | Reply / Push / Content / Profile API（fork 新增） |
+| `LINE_OWNER_USER_ID` | 變數 | 擁有者的 LINE userId（fork 新增） |
+| `MUSE_SDK_TOKEN` | Secret | Muse gadget 協定連線 |
+| `MCP_ADMIN_TOKEN` | Secret | MCP admin 角色 |
+| `MCP_TOKEN` | Secret | MCP read 角色，僅查詢（上游名稱） |
+| `MCP_RECOVERY_TOKEN` | Secret | 斷路器重設，放在 Muse 以外 |
+| `HOOK_TOKEN` | Secret | `/v1/hooks/custom` |
+| `CREDENTIAL_ENCRYPTION_KEY` | Secret | 設定流程的憑證加密 |
+
+不同角色使用不同 token，不得共用。擁有者判定在路由層完成，不依賴 Muse 端的提示詞。
+
+### 12.2 斷路器與連結安全
+
+- 沿用上游 `CIRCUIT_BREAKER`。回覆層送到 LINE 的每一次嘗試，也計入同一來源（`line`）的預算。
+- 設定連結一次性、10 分鐘過期，不得外流。
+- Webhook 驗簽失敗、MCP 角色不符、非擁有者指令、`to` 不在白名單，都只拒絕、不回應細節。
+
+## 13. 檔案異動地圖
+
+上游要改的檔案：
+
+| 檔案 | 異動 |
+|---|---|
+| `src/webhook.ts` | `Bindings` 新增 `LINE_CHANNEL_ACCESS_TOKEN`、`LINE_OWNER_USER_ID` |
+| `src/providers/line.ts` | schema 加 `replyToken`、`mention`；輸出改交給 `src/line/inbound.ts` 決定是否排入與轉交內容 |
+| `src/link/chat.ts` | 匯出 `openChannel` 等既有內部函式；`sendOverLink` 接受可選的 `items` |
+| `src/inbox.ts` | 投遞時依事件帶的目的地 side chat 送出；LINE 事件改走回覆層 |
+| `src/store.ts` | 建立第 11 節五張表 |
+| `src/mcp.ts` | admin 區塊註冊三個 `send_line_*` 工具；`handleMcp` 增加 `env` 參數 |
+| `src/index.ts` | `/mcp` 路由傳入 `c.env` |
+
+上游檔案只做「接線」層級的改動，新邏輯放在新模組：
+
+| 新檔案 | 職責 |
+|---|---|
+| `src/line/inbound.ts` | 第 7 節路由：指令攔截、擁有者與群組閘門、轉交文字組裝 |
+| `src/line/reply.ts` | 第 8.1 節：訂閱、送出、等待回答 |
+| `src/line/turn.ts` | `muse_turn.py` 的 TypeScript 移植 |
+| `src/line/send.ts` | 切段、尾標、Reply / Push 判定、計數、佇列 |
+| `src/line/ui.ts` | `line-ui` 解析與 Flex / Location / Quick Reply 轉換 |
+| `src/line/commands.ts` | 五個斜線指令 |
+| `src/line/groups.ts` | 白名單、顯示名、成員數、per-group 綁定 |
+| `src/line/api.ts` | LINE Messaging API 的薄封裝 |
+
+## 14. 實作順序
+
+| Phase | 工作 | 完成條件 |
+|---|---|---|
+| 0. Fork 與部署骨架 | Fork 上游、設 Secrets、部署未改版的 Worker、綁一個 side chat | 上游 inbound 原樣跑通：LINE 傳訊能在 side chat 收到 |
+| 0.5 協定驗證 | 在 Worker 上做最小原型：送一張圖到測試 side chat；訂閱並讀回答直到完成；量測 Durable Object 維持 300 秒連線的行為 | 圖片能讓 Muse 看到並回答；Worker 能讀回完整回答文字 |
+| 1. Outbound 基礎 | `replyToken`、`LINE_CHANNEL_ACCESS_TOKEN`、`src/line/api.ts`、`send.ts` 最小版；先用 curl 打 Push API 驗證 token | curl Push 成功；`send_line_message` 能送達擁有者 |
+| 2. 回覆層 | `reply.ts`、`turn.ts`、50 秒判定、尾標、切段、計數、佇列、轉交格式 | 1 對 1 文字來回尾標 `[Reply]`；人為延遲 55 秒改走 Push 且尾標正確 |
+| 3. 指令路由器 | 五個指令、Quick Reply 切換、白名單寫入 | `/chat` 切換後下一則訊息進新 side chat |
+| 4. 群組支援 | 雙閘門、顯示名、per-group 綁定、群組圖片忽略、群組 Push 依人數計數 | 未許可群組 `@Muse` 不回；許可群組未 `@` 不回 |
+| 5. 豐富 UI 與圖片 | `line-ui` 轉換、`send_line_cards`、`send_line_location`、1 對 1 圖片轉發 | 卡片與 Location 在 50 秒內走 Reply 正確顯示；圖片能得到回答 |
+
+## 15. 部署與驗收
+
+### 15.1 部署順序
+
+1. Fork MuseKnock，依第 14 節完成各 Phase。
+2. 設定全部 Secrets 與變數（第 12.1 節）。
+3. 部署 Worker。
+4. 在 Muse 新增自訂連接器，URL 為 Worker 網址加 `/mcp`，使用 admin token。
+5. 用瀏覽器設定連結綁定 side chat。
+6. 在 LINE Developers Console 將 Webhook URL 設為 `/v1/hooks/line` 並執行 Verify。
+7. 加官方帳號為好友，逐項驗收第 15.2 節。
+
+### 15.2 驗收清單
+
+- [ ] 1 對 1 文字來回正常，回答自動送回 LINE，尾標為 `[Reply]`
+- [ ] 1 對 1 圖片 2 MiB 內能轉給 Muse 並得到回答
+- [ ] 1 對 1 圖片超過 2 MiB 時改傳文字說明，不轉圖
+- [ ] 人為延遲至 55 秒，回覆改走 Push，尾標為 `[Push N/180]` 且 `N` 正確遞增
+- [ ] 對群組 Push 時，`N` 依群組人數遞增
+- [ ] 長文超過 5,000 字自動切成多則；超過 5 則時最後一則註明未送完
+- [ ] Push 累計達 180 後停止 Push、Reply 照常、side chat 留有「本月 Push 已滿」紀錄；主動通知進入佇列並於下月補送
+- [ ] Muse 回答逾 300 秒未完成時，依第 8.1 節處理且不重送
+- [ ] 未許可群組 `@Muse` 不回覆
+- [ ] 已許可群組未 `@Muse` 不回覆；有 `@Muse` 才回，且轉交文字附發言者顯示名
+- [ ] 群組圖片一律忽略，不觸發任何回覆
+- [ ] `/chat` 列出 side chat，Quick Reply 切換後下一則訊息進新 side chat
+- [ ] 在未許可群組中 `/allow-group` 可執行，之後該群組才開始回覆；`/disallow-group` 後立即停止
+- [ ] 非擁有者傳訊與下指令一律無回應
+- [ ] `send_line_message` 主動通知能送達擁有者與已許可群組；`to` 為其他對象時被拒絕
+- [ ] `send_line_cards` 卡片正確顯示標題、說明、按鈕與圖片
+- [ ] `send_line_location` Location 卡片位置正確
+- [ ] 回答含 `line-ui` 區塊時轉成卡片，且 50 秒內走 Reply
+- [ ] 驗簽失敗的 webhook 回 401 且不進佇列；重複 `webhookEventId` 不重複投遞
+- [ ] read 角色呼叫 `send_line_*` 被拒絕
