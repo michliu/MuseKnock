@@ -218,7 +218,12 @@ flowchart LR
    - ≤ 50 秒，且 `replyToken` 未使用：走 Reply，尾標 `[Reply]`。
    - 否則走 Push，尾標 `[Push N/180]`，`N` 為送出後的當月累計值。
 
-同一 side chat 的回答以訂閱開始後的第一個 assistant 回答為準。同一來源有多則訊息排隊時，依上游 inbox 順序逐則處理，前一則回答完成才送下一則，避免回答對錯訊息。
+同一 side chat 的回答以訂閱開始後的第一個 assistant 回答為準。
+
+實作方式：訊息送進 Muse、收到確認後，立即把上游佇列的事件標為已送達，再於同一次 Durable Object alarm 內繼續等待回答。這樣不會觸發上游 2 分鐘的投遞逾時，也不會重送。代價與上游限制：
+
+- 等待回答期間，其他 LINE 訊息排隊，逐則處理。
+- 上游全域每分鐘最多投遞 3 則，每個來源每分鐘最多收 10 則；超過的訊息延後投遞，可能因此超過 50 秒而改走 Push。同一來源有多則訊息排隊時，依上游 inbox 順序逐則處理，前一則回答完成才送下一則，避免回答對錯訊息。
 
 > [!NOTE]
 > Phase 0.5 已實測：加上 keepalive 後，連線可維持 280 秒以上（第 6.4 節）。正式版在 Durable Object 的 alarm 內執行；alarm 的執行時間上限遠高於 300 秒，但仍須在 Phase 2 以正式路徑再驗證一次。
@@ -387,7 +392,8 @@ CREATE TABLE line_push_queue (
 |---|---|---|
 | `LINE_CHANNEL_SECRET` | Secret | Webhook 驗簽（上游已有） |
 | `LINE_CHANNEL_ACCESS_TOKEN` | Secret | Reply / Push / Content / Profile API（fork 新增） |
-| `LINE_OWNER_USER_ID` | 變數 | 擁有者的 LINE userId（fork 新增） |
+| `LINE_OWNER_USER_ID` | 變數 | 擁有者的 LINE userId（fork 新增）。未設定時 LINE 維持上游行為：事件以 JSON 通知轉進 side chat、不回覆 |
+| `LINE_REPLY_WINDOW_MS` | 變數（僅測試用） | 只能把 50 秒的 Reply 門檻調小（1,000～50,000），用來在驗收時強制走 Push；正式運作時不設定 |
 | `MUSE_SDK_TOKEN` | Secret | Muse gadget 協定連線 |
 | `MCP_ADMIN_TOKEN` | Secret | MCP admin 角色 |
 | `MCP_TOKEN` | Secret | MCP read 角色，僅查詢（上游名稱） |
@@ -413,7 +419,6 @@ CREATE TABLE line_push_queue (
 | `src/providers/line.ts` | schema 加 `replyToken`、`mention`；輸出改交給 `src/line/inbound.ts` 決定是否排入與轉交內容 |
 | `src/link/chat.ts` | 匯出 `openChannel` 等既有內部函式；`sendOverLink` 接受可選的 `items` |
 | `src/inbox.ts` | 投遞時依事件帶的目的地 side chat 送出；LINE 事件改走回覆層 |
-| `src/store.ts` | 建立第 11 節五張表 |
 | `src/mcp.ts` | admin 區塊註冊三個 `send_line_*` 工具；工具轉呼叫 Inbox Durable Object 的方法 |
 
 發送一律在 Inbox Durable Object 內執行，讓 Push 計數與佇列和發送在同一處、不會有繞過計數器的路徑；因此 `handleMcp` 不需要 `env` 參數，`src/index.ts` 的 `/mcp` 路由不必修改。LINE 錯誤在 Durable Object 內轉成回傳值，因為錯誤型別跨 RPC 後無法以 `instanceof` 判斷。
@@ -430,6 +435,7 @@ CREATE TABLE line_push_queue (
 | `src/line/commands.ts` | 五個斜線指令 |
 | `src/line/groups.ts` | 白名單、顯示名、成員數、per-group 綁定 |
 | `src/line/api.ts` | LINE Messaging API 的薄封裝 |
+| `src/line/state.ts` | 第 11 節五張表與存取；上游 `src/store.ts` 不修改 |
 
 ## 14. 實作順序
 

@@ -2,6 +2,8 @@ import { HTTPException } from 'hono/http-exception'
 import { z } from 'zod'
 import { parseJson, verifyHmac, type ProviderDelivery } from '../provider.ts'
 import type { WorkerEnv } from '../webhook.ts'
+import { lineApi } from '../line/api.ts'
+import { routeEvents, twoWay } from '../line/inbound.ts'
 
 const webhook = z.object({
   events: z.array(
@@ -45,6 +47,23 @@ export async function line(
 
   const parsed = webhook.safeParse(parseJson(body))
   if (!parsed.success) throw new HTTPException(400, { message: 'Invalid LINE event batch' })
+  const retractedMessageIds = parsed.data.events.flatMap((event) =>
+    event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
+  )
+  if (twoWay(env)) {
+    const routed = routeEvents(env, parsed.data.events, Date.now())
+    await Promise.all(
+      [...new Set(routed.flatMap((event) => (event.loadingFor ? [event.loadingFor] : [])))].map((chatId) =>
+        // The loading animation is cosmetic: never let it fail the webhook.
+        (async () => lineApi(env).loading(chatId, 60))().catch(() => {}),
+      ),
+    )
+    return {
+      retractedMessageIds,
+      events: routed.map(({ loadingFor: _loadingFor, ...event }) => event),
+      response: new Response(null),
+    }
+  }
   return {
     retractedMessageIds: parsed.data.events.flatMap((event) =>
       event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],

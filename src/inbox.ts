@@ -7,9 +7,13 @@ import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
-import { probeSideChat, type ProbeInput } from './line/probe.ts'
 import { LineApiError, LineNotConfigured, type LineBindings } from './line/api.ts'
-import { isAllowedTarget, pushLine, textMessage, type QuickReplyInput } from './line/send.ts'
+
+const answerTimeoutMs = 300_000
+import { parseEnvelope, type LineEnvelope } from './line/inbound.ts'
+import { converse } from './line/reply.ts'
+import { drainPushQueue, outcomeOf, resolveTarget, sendLine, textMessages, type Outbound, type QuickReplyInput } from './line/send.ts'
+import { LineState, pushMonthlyCap } from './line/state.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -27,6 +31,7 @@ export type MuseBindings = MuseDeviceBindings & LineBindings & {
 
 export class Inbox extends DurableObject<MuseBindings> {
   private queue: DeliveryQueue
+  private lineState?: LineState
   private device: MuseDevice | null
   private pairing: string | null
   private readonly credentials: CredentialStore
@@ -536,7 +541,18 @@ export class Inbox extends DurableObject<MuseBindings> {
     }))
   }
 
+  private get line() {
+    this.lineState ??= new LineState(this.ctx.storage.sql)
+    return this.lineState
+  }
+
+  private get outbound(): Outbound {
+    return { env: this.env, state: this.line }
+  }
+
   private async deliver(device: MuseDevice, vm: Vm, event: Claim) {
+    const envelope = event.source === 'line' ? parseEnvelope(event.text) : null
+    if (envelope) return this.deliverLine(device, vm, event, envelope)
     const queue = this.queue
     const { attempt, sessionId, vmId: _vmId, ...notification } = event
     const message =
@@ -547,6 +563,44 @@ export class Inbox extends DurableObject<MuseBindings> {
       outcome = await sendSideChat(vm, device.nodeId, sessionId, message)
     } finally {
       queue.finish(event.id, attempt, outcome)
+    }
+  }
+
+  /** Two-way LINE delivery (spec 8.1): post, wait for Muse's answer, send it to LINE. */
+  private async deliverLine(device: MuseDevice, vm: Vm, event: Claim, envelope: LineEnvelope) {
+    const queue = this.queue
+    const line = this.line
+    line.prune(Date.now())
+    line.beginDelivery(envelope.eventId, envelope.lineId, envelope.replyToken, envelope.receivedAt)
+    let finished = false
+    const conversation = await converse(vm, device.nodeId, event.sessionId, {
+      message: envelope.relay,
+      answerTimeoutMs,
+      onPosted: (outcome) => {
+        finished = true
+        queue.finish(event.id, event.attempt, outcome)
+      },
+    })
+    if (!finished) queue.finish(event.id, event.attempt, conversation.outcome)
+    let answer = conversation.answer
+    if (!answer) {
+      if (conversation.outcome === 'sent') line.finishDelivery(envelope.eventId, 'no_answer', Date.now())
+      return
+    }
+    if (!conversation.complete) answer += '\n\n（回答未完成）'
+    try {
+      await drainPushQueue(this.outbound).catch((error) => console.warn('LINE push queue drain failed', String(error)))
+      const result = await sendLine(this.outbound, envelope.lineId, textMessages(answer), {
+        eventId: envelope.eventId, receivedAt: envelope.receivedAt,
+      })
+      line.finishDelivery(envelope.eventId, outcomeOf(result), Date.now())
+      if (result.route === 'cap_reached') {
+        await sendSideChat(vm, device.nodeId, event.sessionId,
+          `[MuseKnock] 本月 Push 已滿（${result.pushUsed}/${pushMonthlyCap}），上一則回答未送達 LINE。此訊息僅為紀錄，不需回覆。`)
+      }
+    } catch (error) {
+      line.finishDelivery(envelope.eventId, 'failed', Date.now())
+      console.warn('LINE answer delivery failed', error instanceof LineApiError ? error.status : String(error))
     }
   }
 
@@ -580,22 +634,19 @@ export class Inbox extends DurableObject<MuseBindings> {
     })
   }
 
-  // Phase 0.5 protocol probe (temporary, admin only).
-  async probeLine(input: ProbeInput) {
-    const device = this.device
-    if (!device || !this.credentialStorageReady) return { error: 'device not configured' }
-    const target = this.queue.getActiveSideChat()
-    if (!target) return { error: 'no active side chat' }
-    const leases = await this.resolveLeases(device)
-    const vm = leases.find(lease => lease.vmId === target.vmId) ?? leases[0]
-    return probeSideChat(vm, device.nodeId, target.sessionId, input)
-  }
-
-  /** Proactive LINE notification (spec 10.1). Sending runs here so Phase 2's counter lives in this object. */
-  async sendLineMessage(input: { to: string; text: string; quickReply?: QuickReplyInput }) {
-    if (!isAllowedTarget(this.env, input.to, () => false)) return { error: 'rejected' } as const
+  /** Proactive LINE notification (spec 10.1). Sending runs here so the Push counter cannot be bypassed. */
+  async sendLineMessage(input: { to?: string; text: string; quickReply?: QuickReplyInput }) {
+    const to = resolveTarget(this.env, this.line, input.to)
+    if (!to) return { error: 'rejected' } as const
+    const messages = textMessages(input.text, input.quickReply)
     try {
-      return await pushLine(this.env, input.to, [textMessage(input.text, input.quickReply)])
+      await drainPushQueue(this.outbound).catch((error) => console.warn('LINE push queue drain failed', String(error)))
+      const result = await sendLine(this.outbound, to, messages)
+      if (result.route === 'cap_reached') {
+        this.line.queuePush(to, messages, Date.now())
+        return { route: 'queued_next_month', pushUsed: result.pushUsed, pushCap: pushMonthlyCap } as const
+      }
+      return result
     } catch (error) {
       if (error instanceof LineNotConfigured) return { error: 'not_configured' } as const
       if (error instanceof LineApiError) {
@@ -603,6 +654,15 @@ export class Inbox extends DurableObject<MuseBindings> {
         return { error: 'line_rejected', status: error.status } as const
       }
       throw error
+    }
+  }
+
+  listLineTargets() {
+    return {
+      targets: [
+        ...(this.env.LINE_OWNER_USER_ID ? [{ to: 'me', type: 'user' }] : []),
+        ...this.line.allowedGroupLabels().map(({ label }) => ({ to: label, type: 'group' })),
+      ],
     }
   }
 

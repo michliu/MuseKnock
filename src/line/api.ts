@@ -3,6 +3,8 @@
 export type LineBindings = {
   LINE_CHANNEL_ACCESS_TOKEN?: string
   LINE_OWNER_USER_ID?: string
+  /** Test-only: shrink the 50 s Reply window to force Push in acceptance checks. */
+  LINE_REPLY_WINDOW_MS?: string
 }
 
 export type LineMessage = { type: string } & Record<string, unknown>
@@ -74,7 +76,9 @@ export function lineApi(env: LineBindings) {
     /** Messages LINE has counted against this month's quota. */
     async quotaConsumption() {
       const response = await call('/v2/bot/message/quota/consumption')
-      return ((await response.json()) as { totalUsage: number }).totalUsage
+      const usage = ((await response.json()) as { totalUsage?: unknown }).totalUsage
+      if (typeof usage !== 'number' || !Number.isInteger(usage) || usage < 0) throw new Error('Invalid LINE quota response')
+      return usage
     },
   }
 }

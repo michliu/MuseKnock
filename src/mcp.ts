@@ -4,7 +4,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import { sideChatId } from './muse-device.ts'
 import type { Inbox } from './inbox.ts'
-import { lineId, quickReplyInput } from './line/send.ts'
+import { quickReplyInput } from './line/send.ts'
 
 export type McpRole = 'read' | 'admin' | 'recovery'
 
@@ -21,6 +21,7 @@ type DeliveryControls = Pick<
   | 'createSettingsLink'
   | 'sendTestNotification'
   | 'sendLineMessage'
+  | 'listLineTargets'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -56,6 +57,16 @@ export async function handleMcp(
       annotations: readOnly,
     },
     async () => result(await inbox.getSetupStatus()),
+  )
+
+  server.registerTool(
+    'list_line_targets',
+    {
+      description:
+        'List who send_line_message can reach: "me" (the owner) and the labels of allowed LINE groups. Contains no LINE IDs.',
+      annotations: readOnly,
+    },
+    async () => result(await inbox.listLineTargets()),
   )
 
   server.registerTool(
@@ -228,7 +239,8 @@ export async function handleMcp(
         description:
           'Send a proactive LINE text message to the owner or an allowed LINE group. Always sent as a billed Push message. Do not use this to answer a LINE message relayed into this chat; answer those in plain text and MuseKnock delivers the answer.',
         inputSchema: {
-          to: z.string().regex(lineId).describe('Owner userId (U...) or allowed groupId (C...).'),
+          to: z.string().min(1).max(64).optional()
+            .describe('Omit or use "me" for the owner; use a group label from list_line_targets for a group.'),
           text: z.string().min(1).max(5000),
           quickReply: quickReplyInput.optional(),
         },
@@ -236,6 +248,8 @@ export async function handleMcp(
       },
       async (input) => {
         const sent = await inbox.sendLineMessage(input)
+        if ('route' in sent && sent.route === 'queued_next_month')
+          return result({ ...sent, note: 'This month\'s Push limit is reached; the message is queued for next month.' })
         if ('error' in sent) {
           if (sent.error === 'rejected') return failure('This recipient is not allowed.')
           if (sent.error === 'not_configured') return failure('Configure LINE_CHANNEL_ACCESS_TOKEN first.')
