@@ -69,6 +69,10 @@ export function lineApi(env: LineBindings) {
       )
       return (await response.json()) as { displayName?: string }
     },
+    async groupSummary(groupId: string) {
+      const response = await call(`/v2/bot/group/${encodeURIComponent(groupId)}/summary`)
+      return (await response.json()) as { groupName?: string }
+    },
     async groupMemberCount(groupId: string) {
       const response = await call(`/v2/bot/group/${encodeURIComponent(groupId)}/members/count`)
       return ((await response.json()) as { count: number }).count

@@ -7,11 +7,12 @@ import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
-import { LineApiError, LineNotConfigured, type LineBindings } from './line/api.ts'
+import { LineApiError, LineNotConfigured, lineApi, type LineBindings } from './line/api.ts'
 
 const answerTimeoutMs = 300_000
 import { parseEnvelope, type LineEnvelope } from './line/inbound.ts'
 import { converse } from './line/reply.ts'
+import { runCommand, type Command, type CommandOps } from './line/commands.ts'
 import { drainPushQueue, outcomeOf, resolveTarget, sendLine, textMessages, type Outbound, type QuickReplyInput } from './line/send.ts'
 import { LineState, pushMonthlyCap } from './line/state.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
@@ -572,8 +573,23 @@ export class Inbox extends DurableObject<MuseBindings> {
     const line = this.line
     line.prune(Date.now())
     line.beginDelivery(envelope.eventId, envelope.lineId, envelope.replyToken, envelope.receivedAt)
+    // A /chat binding overrides the destination recorded when the event was accepted.
+    let sessionId = event.sessionId
+    const bound = line.bindingFor(envelope.lineId)
+    if (bound && bound !== sessionId) {
+      const chat = this.queue.listSideChats().chats.find((c) => c.sessionId === bound)
+      const target = chat && this.queue.getSideChat(chat.name)
+      if (target) {
+        const leases = target.vmId === vm.vmId ? [vm] : await this.resolveLeases(device)
+        const leased = leases.find((lease) => lease.vmId === target.vmId)
+        if (leased) {
+          vm = leased
+          sessionId = target.sessionId
+        }
+      }
+    }
     let finished = false
-    const conversation = await converse(vm, device.nodeId, event.sessionId, {
+    const conversation = await converse(vm, device.nodeId, sessionId, {
       message: envelope.relay,
       answerTimeoutMs,
       onPosted: (outcome) => {
@@ -595,12 +611,45 @@ export class Inbox extends DurableObject<MuseBindings> {
       })
       line.finishDelivery(envelope.eventId, outcomeOf(result), Date.now())
       if (result.route === 'cap_reached') {
-        await sendSideChat(vm, device.nodeId, event.sessionId,
+        await sendSideChat(vm, device.nodeId, sessionId,
           `[MuseKnock] 本月 Push 已滿（${result.pushUsed}/${pushMonthlyCap}），上一則回答未送達 LINE。此訊息僅為紀錄，不需回覆。`)
       }
     } catch (error) {
       line.finishDelivery(envelope.eventId, 'failed', Date.now())
       console.warn('LINE answer delivery failed', error instanceof LineApiError ? error.status : String(error))
+    }
+  }
+
+  /** Runs an owner's slash command and answers it with a free Reply (spec 9). */
+  async runLineCommand(command: Command) {
+    const line = this.line
+    const ops: CommandOps = {
+      listChats: () => this.queue.listSideChats().chats,
+      currentSessionId: (chatId) => line.bindingFor(chatId) ?? this.queue.getActiveSideChat()?.sessionId ?? null,
+      bind: (chatId, chatType, chat) => line.setBinding(chatId, chatType, chat.sessionId, chat.name),
+      register: async (sessionId) => {
+        const existing = this.queue.listSideChats().chats.find((c) => c.sessionId === sessionId)
+        if (existing) return existing
+        const name = 'chat-' + sessionId.slice(0, 8).toLowerCase()
+        const result = await this.registerSideChat(name, sessionId)
+        return 'error' in result ? { error: result.error } : { name, sessionId }
+      },
+      groupName: async (groupId) => {
+        try {
+          return (await lineApi(this.env).groupSummary(groupId)).groupName ?? null
+        } catch {
+          return null
+        }
+      },
+      allowGroup: (groupId, label) => line.allowGroup(groupId, label, this.env.LINE_OWNER_USER_ID ?? '', Date.now()),
+      disallowGroup: (groupId) => line.disallowGroup(groupId),
+    }
+    const messages = await runCommand(command, ops)
+    if (!command.replyToken) return
+    try {
+      await lineApi(this.env).reply(command.replyToken, messages)
+    } catch (error) {
+      console.warn('LINE command reply failed', error instanceof LineApiError ? error.status : String(error))
     }
   }
 

@@ -1,6 +1,7 @@
 // Inbound routing for LINE (spec 7). Decides which webhook events reach Muse and
 // wraps them in an envelope the Inbox delivers through the reply layer.
 import type { LineBindings } from './api.ts'
+import { parseCommand, type Command } from './commands.ts'
 
 export type LineEvent = {
   webhookEventId: string
@@ -47,16 +48,35 @@ export function twoWay(env: LineBindings) {
   return !!env.LINE_OWNER_USER_ID
 }
 
-export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: number): RoutedEvent[] {
+export type Routed = { relayed: RoutedEvent[]; commands: Command[] }
+
+function chatOf(source: LineEvent['source']): { chatId: string; chatType: Command['chatType'] } | null {
+  if (source?.type === 'user' && source.userId) return { chatId: source.userId, chatType: 'user' }
+  if (source?.type === 'group' && source.groupId) return { chatId: source.groupId, chatType: 'group' }
+  if (source?.type === 'room' && source.roomId) return { chatId: source.roomId, chatType: 'room' }
+  return null
+}
+
+export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: number): Routed {
   const owner = env.LINE_OWNER_USER_ID
-  const routed: RoutedEvent[] = []
+  const routed: Routed = { relayed: [], commands: [] }
   if (!owner) return routed
   for (const event of events) {
     if (event.type !== 'message' || !event.message) continue
     const source = event.source
-    // Phase 2: 1:1 chats with the owner only. Groups arrive in Phase 4.
-    if (source?.type !== 'user' || source.userId !== owner) continue
-    if (event.message.type !== 'text' || !event.message.text) continue
+    const chat = chatOf(source)
+    if (!chat) continue
+    const text = event.message.type === 'text' ? event.message.text ?? '' : ''
+    // Commands come first, ahead of the group gates, so /allow-group works in a new group.
+    const command = parseCommand(text)
+    if (command) {
+      // Anyone but the owner is ignored silently (spec 9).
+      if (source?.userId === owner) routed.commands.push({ ...command, ...chat, replyToken: event.replyToken })
+      continue
+    }
+    // Phase 2/3: 1:1 chats with the owner only. Groups arrive in Phase 4.
+    if (chat.chatType !== 'user' || chat.chatId !== owner) continue
+    if (!text) continue
     const envelope: LineEnvelope = {
       v: 1,
       eventId: event.webhookEventId,
@@ -64,9 +84,9 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
       lineType: 'user',
       replyToken: event.replyToken,
       receivedAt,
-      relay: '[LINE 1對1]\n' + event.message.text,
+      relay: '[LINE 1對1]\n' + text,
     }
-    routed.push({
+    routed.relayed.push({
       key: event.webhookEventId,
       messageId: event.message.id,
       type: 'message',

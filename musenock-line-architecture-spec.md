@@ -275,6 +275,12 @@ Muse 回答中以下列格式標記豐富 UI：
 
 非擁有者送出任何指令一律忽略，不回覆、不報錯。
 
+實作方式：
+
+- 指令在 webhook 處理中交給 Inbox Durable Object 執行，直接以 Reply API 回應；指令回覆不加尾標，也不進上游佇列。
+- 綁定存在 `line_bindings`（以 side chat 的 session id 記錄），在投遞時才套用；沒有綁定的聊天使用上游設定頁選定的 active side chat。上游 `side_chats` 表不修改。
+- `/chat <URL>` 從網址中取出 side chat 的 UUID，經上游驗證流程確認存在後，以 `chat-` 加 UUID 前 8 碼為名稱註冊；已註冊過的 session 直接沿用原名稱。
+
 ## 10. MCP 工具（主動通知）
 
 主動通知是反方向流程：Muse 在 side chat 中呼叫下列工具。三個工具皆為 admin 角色限定，read 角色呼叫應被拒絕。工具一律走 Push，計數與上限照第 8.2 節。

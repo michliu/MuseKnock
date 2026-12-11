@@ -119,6 +119,45 @@ export class LineState {
     this.sql.exec('DELETE FROM line_push_queue WHERE id = ?', id)
   }
 
+  bindingFor(lineId: string) {
+    return this.sql.exec<{ side_chat_id: string }>(
+      'SELECT side_chat_id FROM line_bindings WHERE line_id = ?', lineId,
+    ).toArray()[0]?.side_chat_id ?? null
+  }
+
+  setBinding(lineId: string, lineType: string, sessionId: string, label: string) {
+    this.sql.exec(
+      `INSERT INTO line_bindings (line_id, line_type, side_chat_id, label) VALUES (?, ?, ?, ?)
+       ON CONFLICT (line_id) DO UPDATE SET side_chat_id = excluded.side_chat_id, label = excluded.label`,
+      lineId, lineType, sessionId, label,
+    )
+  }
+
+  /** Allows a group, or relabels it; fails when another group holds the label. */
+  allowGroup(groupId: string, label: string, by: string, now: number): 'ok' | 'label_taken' {
+    const holder = this.groupByLabel(label)
+    if (holder && holder !== groupId) return 'label_taken'
+    this.sql.exec(
+      `INSERT INTO line_allowed_groups (group_id, label, allowed_by, allowed_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (group_id) DO UPDATE SET label = excluded.label, allowed_by = excluded.allowed_by,
+         allowed_at = excluded.allowed_at`,
+      groupId, label.trim(), by, now,
+    )
+    return 'ok'
+  }
+
+  disallowGroup(groupId: string) {
+    return this.sql.exec<{ group_id: string }>(
+      'DELETE FROM line_allowed_groups WHERE group_id = ? RETURNING group_id', groupId,
+    ).toArray().length > 0
+  }
+
+  groupLabel(groupId: string) {
+    return this.sql.exec<{ label: string }>(
+      'SELECT label FROM line_allowed_groups WHERE group_id = ?', groupId,
+    ).toArray()[0]?.label ?? null
+  }
+
   allowedGroupIds() {
     return new Set(this.sql.exec<{ group_id: string }>('SELECT group_id FROM line_allowed_groups').toArray()
       .map((row) => row.group_id))

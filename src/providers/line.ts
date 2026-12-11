@@ -1,7 +1,7 @@
 import { HTTPException } from 'hono/http-exception'
 import { z } from 'zod'
 import { parseJson, verifyHmac, type ProviderDelivery } from '../provider.ts'
-import type { WorkerEnv } from '../webhook.ts'
+import { inbox, type WorkerEnv } from '../webhook.ts'
 import { lineApi } from '../line/api.ts'
 import { routeEvents, twoWay } from '../line/inbound.ts'
 
@@ -51,7 +51,8 @@ export async function line(
     event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
   )
   if (twoWay(env)) {
-    const routed = routeEvents(env, parsed.data.events, Date.now())
+    const { relayed: routed, commands } = routeEvents(env, parsed.data.events, Date.now())
+    for (const command of commands) await inbox(env).runLineCommand(command)
     await Promise.all(
       [...new Set(routed.flatMap((event) => (event.loadingFor ? [event.loadingFor] : [])))].map((chatId) =>
         // The loading animation is cosmetic: never let it fail the webhook.
