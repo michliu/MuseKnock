@@ -4,6 +4,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import { sideChatId } from './muse-device.ts'
 import type { Inbox } from './inbox.ts'
+import { lineId, quickReplyInput } from './line/send.ts'
 
 export type McpRole = 'read' | 'admin' | 'recovery'
 
@@ -19,6 +20,7 @@ type DeliveryControls = Pick<
   | 'createBrowserSetupLink'
   | 'createSettingsLink'
   | 'sendTestNotification'
+  | 'sendLineMessage'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -217,6 +219,29 @@ export async function handleMcp(
             'Test notification rate limit reached. Retry in 60 seconds with the same request ID.',
           )
         return result(receipt)
+      },
+    )
+
+    server.registerTool(
+      'send_line_message',
+      {
+        description:
+          'Send a proactive LINE text message to the owner or an allowed LINE group. Always sent as a billed Push message. Do not use this to answer a LINE message relayed into this chat; answer those in plain text and MuseKnock delivers the answer.',
+        inputSchema: {
+          to: z.string().regex(lineId).describe('Owner userId (U...) or allowed groupId (C...).'),
+          text: z.string().min(1).max(5000),
+          quickReply: quickReplyInput.optional(),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async (input) => {
+        const sent = await inbox.sendLineMessage(input)
+        if ('error' in sent) {
+          if (sent.error === 'rejected') return failure('This recipient is not allowed.')
+          if (sent.error === 'not_configured') return failure('Configure LINE_CHANNEL_ACCESS_TOKEN first.')
+          return failure(`LINE rejected the message (HTTP ${sent.status}).`)
+        }
+        return result(sent)
       },
     )
 

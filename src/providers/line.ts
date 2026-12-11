@@ -7,6 +7,7 @@ const webhook = z.object({
   events: z.array(
     z.object({
       webhookEventId: z.string().regex(/^[!-~]{1,128}$/),
+      replyToken: z.string().optional(),
       type: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),
       timestamp: z.number().optional(),
       source: z
@@ -48,7 +49,7 @@ export async function line(
     retractedMessageIds: parsed.data.events.flatMap((event) =>
       event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
     ),
-    events: parsed.data.events.map(({ webhookEventId, ...event }) => ({
+    events: parsed.data.events.map(({ webhookEventId, replyToken: _replyToken, ...event }) => ({
       key: webhookEventId,
       messageId: event.type === 'message' ? event.message?.id : undefined,
       type: event.type.toLowerCase(),

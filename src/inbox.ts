@@ -8,12 +8,14 @@ import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
 import { probeSideChat, type ProbeInput } from './line/probe.ts'
+import { LineApiError, LineNotConfigured, type LineBindings } from './line/api.ts'
+import { isAllowedTarget, pushLine, textMessage, type QuickReplyInput } from './line/send.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
 
-export type MuseBindings = MuseDeviceBindings & {
+export type MuseBindings = MuseDeviceBindings & LineBindings & {
   CIRCUIT_BREAKER?: string
   CREDENTIAL_ENCRYPTION_KEY?: string
   DISCORD_CHANNEL_ID?: string
@@ -587,6 +589,21 @@ export class Inbox extends DurableObject<MuseBindings> {
     const leases = await this.resolveLeases(device)
     const vm = leases.find(lease => lease.vmId === target.vmId) ?? leases[0]
     return probeSideChat(vm, device.nodeId, target.sessionId, input)
+  }
+
+  /** Proactive LINE notification (spec 10.1). Sending runs here so Phase 2's counter lives in this object. */
+  async sendLineMessage(input: { to: string; text: string; quickReply?: QuickReplyInput }) {
+    if (!isAllowedTarget(this.env, input.to, () => false)) return { error: 'rejected' } as const
+    try {
+      return await pushLine(this.env, input.to, [textMessage(input.text, input.quickReply)])
+    } catch (error) {
+      if (error instanceof LineNotConfigured) return { error: 'not_configured' } as const
+      if (error instanceof LineApiError) {
+        console.warn('LINE push failed', error.status, error.body.slice(0, 300))
+        return { error: 'line_rejected', status: error.status } as const
+      }
+      throw error
+    }
   }
 
   listSideChats() {

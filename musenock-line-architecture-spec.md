@@ -17,7 +17,7 @@ v1 原文保存在 `musenock-line-architecture-spec.v1.md`。v2 依據實際閱�
 | 7 | MCP 工具的 `to` 只允許擁有者與已許可群組 | v1 未限制，可對任意對象推播 |
 | 8 | 尾標規則、Muse 轉交文字格式、主動通知的月份歸屬明確化 | v1 未定義 |
 | 9 | Secrets 名稱對齊上游（`MCP_TOKEN`、`MCP_RECOVERY_TOKEN`） | v1 寫 `MCP_READ_TOKEN`，上游不存在 |
-| 10 | 上游異動檔案由 4 個擴充為 7 個；新增 Phase 0.5 協定驗證 | 圖片 `items`、回覆訂閱、多目的地都必須碰上游檔案 |
+| 10 | 上游異動檔案改為 6 個；新增 Phase 0.5 協定驗證 | 圖片 `items`、回覆訂閱、多目的地都必須碰上游檔案 |
 
 ## 1. 文件目的與使用方式
 
@@ -389,13 +389,14 @@ CREATE TABLE line_push_queue (
 
 | 檔案 | 異動 |
 |---|---|
-| `src/webhook.ts` | `Bindings` 新增 `LINE_CHANNEL_ACCESS_TOKEN`、`LINE_OWNER_USER_ID` |
+| `src/inbox.ts`（`MuseBindings`） | 併入 `LineBindings`：`LINE_CHANNEL_ACCESS_TOKEN`、`LINE_OWNER_USER_ID`；`WorkerEnv` 經由它取得，`src/webhook.ts` 不必修改 |
 | `src/providers/line.ts` | schema 加 `replyToken`、`mention`；輸出改交給 `src/line/inbound.ts` 決定是否排入與轉交內容 |
 | `src/link/chat.ts` | 匯出 `openChannel` 等既有內部函式；`sendOverLink` 接受可選的 `items` |
 | `src/inbox.ts` | 投遞時依事件帶的目的地 side chat 送出；LINE 事件改走回覆層 |
 | `src/store.ts` | 建立第 11 節五張表 |
-| `src/mcp.ts` | admin 區塊註冊三個 `send_line_*` 工具；`handleMcp` 增加 `env` 參數 |
-| `src/index.ts` | `/mcp` 路由傳入 `c.env` |
+| `src/mcp.ts` | admin 區塊註冊三個 `send_line_*` 工具；工具轉呼叫 Inbox Durable Object 的方法 |
+
+發送一律在 Inbox Durable Object 內執行，讓 Push 計數與佇列和發送在同一處、不會有繞過計數器的路徑；因此 `handleMcp` 不需要 `env` 參數，`src/index.ts` 的 `/mcp` 路由不必修改。LINE 錯誤在 Durable Object 內轉成回傳值，因為錯誤型別跨 RPC 後無法以 `instanceof` 判斷。
 
 上游檔案只做「接線」層級的改動，新邏輯放在新模組：
 
