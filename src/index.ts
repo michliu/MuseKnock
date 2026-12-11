@@ -70,6 +70,22 @@ setup.post('/', bodyLimit({ maxSize: 32 * 1024 }), async (c) => {
 })
 app.route('/v1/setup/pairing', setup)
 
+// Phase 0.5 protocol probe (temporary, admin only).
+const probeInput = z.object({
+  message: z.string().min(1).max(4000),
+  image: z.object({ mimeType: z.enum(['image/jpeg', 'image/png', 'image/gif', 'image/webp']),
+    base64: z.string().max(3_000_000) }).optional(),
+  waitMs: z.number().int().min(1000).max(280_000).default(90_000),
+  quietMs: z.number().int().min(500).max(30_000).default(3_000),
+  hold: z.boolean().optional(),
+  keepalive: z.boolean().optional(),
+}).strict()
+app.post('/v1/dev/probe', bodyLimit({ maxSize: 3_200_000 }), checkTokenRoles, adminAuth, async (c) => {
+  const data = probeInput.safeParse(await c.req.json().catch(() => null))
+  if (!data.success) return c.text('Invalid probe.', 400)
+  return c.json(await inbox(c.env).probeLine(data.data))
+})
+
 app.post('/v1/setup/reset', checkTokenRoles, adminAuth, async c => {
   c.header('Cache-Control', 'no-store')
   c.header('Referrer-Policy', 'no-referrer')

@@ -46,7 +46,7 @@ in section 15.2 and report which items pass.
 
 Push 達上限時的行為：停止 Push、主動通知排隊等下個月、Reply 不受影響照常運作，並在對應的 Muse side chat 留一筆「本月 Push 已滿」紀錄，不得靜默丟棄訊息。
 
-其餘關鍵數字：Reply 判定門檻 50 秒、單則文字上限 5,000 字、單次回覆最多 5 則、圖片上限 2 MiB（2,097,152 bytes）、設定連結有效期 10 分鐘且一次性使用、等待 Muse 回答最長 300 秒【待確認】。
+其餘關鍵數字：Reply 判定門檻 50 秒、單則文字上限 5,000 字、單次回覆最多 5 則、圖片上限 2 MiB（2,097,152 bytes）、設定連結有效期 10 分鐘且一次性使用、等待 Muse 回答最長 300 秒。
 
 ## 3. 系統架構總覽
 
@@ -142,6 +142,26 @@ flowchart LR
 
 回答事件：`delta.message_start`、`delta.text_append`、`delta.message_done`、`message.assistant`。完成判定照 SDK `linux/src/musegadget/muse_turn.py` 移植，不自行發明。
 
+### 6.4 Phase 0.5 實測結果（2026-12-11）
+
+以臨時端點 `POST /v1/dev/probe`（admin 限定）對真實 side chat 實測：
+
+| 項目 | 結果 |
+|---|---|
+| 訂閱後送出文字 | 成功；簡單問題約 2.5 秒內完成回答 |
+| 圖片 12 KB / 1.0 MB / 1.94 MB JPEG | 全部成功，Muse 正確描述圖片內容；> 64 KiB 的本體以 16 KiB 分段上傳可行 |
+| 不送 keepalive 保持訂閱 | 最後一個事件後約 2 分鐘，連線被關閉（`Muse Link connection closed`） |
+| 每 20 秒送一次 keepalive，保持 280 秒 | 連線持續到逾時，未中斷 |
+
+據此定版的實作規則：
+
+- **Keepalive**：Worker 無法送 WebSocket ping，改為每 20 秒在 control stream 送一個長度為 0 的控制訊息（4 個 0 位元組）。SDK 也把長度 0 的控制訊息當作 keepalive。
+- **訂閱開頭的舊事件**：訂閱一建立就會收到既有狀態的快照（例如舊的 `task.status: completed`、`approvals.snapshot`）。這些必須忽略，否則會誤判回答已完成。
+- **把回答對應到訊息**：`/chat/stream` 的回應本體帶有使用者訊息的 `message_id`，之後的 `message.user` 事件會帶同一個 id。只有在看到這個 `message.user` 之後出現的 assistant 訊息（`message_id` 以 `assistant-msg-` 開頭）才算回答。assistant 事件的 `reply_to_message_id` 是空字串，不能拿來對應；所以同一 side chat 必須逐則處理（第 8.1 節）。
+- **回答文字**：依序串接 `delta.text_append` 的 `payload.text`；`delta.message_done` 不一定帶完整文字。
+- **完成判定**：收到該 assistant 訊息的 `delta.message_done`，接著出現 `task.status` 為 `completed` / `failed` / `errored` / `cancelled`，再靜默 3 秒（`REPLY_QUIET_S`）即視為完成。
+- **需要使用者核准的動作**：事件中出現 `approvals.snapshot`，表示 Muse 有些動作（例如對外連網）需要使用者在 Muse 中核准。回答可能停在等待核准，由 300 秒上限處理。
+
 ## 7. 進站流程：LINE 到 Muse
 
 ### 7.1 步驟
@@ -188,15 +208,15 @@ flowchart LR
 1. 開啟 Muse Link，對目的地 side chat 發出 `/chat/subscribe`，確認訂閱已被接受。
 2. 送出 `/chat/stream`（文字或圖片）。
 3. 讀取事件串流，依 `muse_turn.py` 規則組合回答；回答完成後關閉連線。
-4. 最長等待 300 秒【待確認】。逾時仍未完成：已收到的部分照送，最後一則註明「（回答未完成）」；完全沒收到則不送任何東西，只記 log。
+4. 最長等待 300 秒。逾時仍未完成：已收到的部分照送，最後一則註明「（回答未完成）」；完全沒收到則不送任何東西，只記 log。
 5. 完成時間減 `received_at`：
    - ≤ 50 秒，且 `replyToken` 未使用：走 Reply，尾標 `[Reply]`。
    - 否則走 Push，尾標 `[Push N/180]`，`N` 為送出後的當月累計值。
 
 同一 side chat 的回答以訂閱開始後的第一個 assistant 回答為準。同一來源有多則訊息排隊時，依上游 inbox 順序逐則處理，前一則回答完成才送下一則，避免回答對錯訊息。
 
-> [!IMPORTANT]
-> Durable Object 在等待回答期間要維持一條對外 WebSocket，最長 300 秒。Cloudflare 對此的計費與逐出行為須在 Phase 0.5 實測確認。
+> [!NOTE]
+> Phase 0.5 已實測：加上 keepalive 後，連線可維持 280 秒以上（第 6.4 節）。正式版在 Durable Object 的 alarm 內執行；alarm 的執行時間上限遠高於 300 秒，但仍須在 Phase 2 以正式路徑再驗證一次。
 
 ### 8.2 Push 計數、上限與佇列
 
@@ -395,7 +415,7 @@ CREATE TABLE line_push_queue (
 | Phase | 工作 | 完成條件 |
 |---|---|---|
 | 0. Fork 與部署骨架 | Fork 上游、設 Secrets、部署未改版的 Worker、綁一個 side chat | 上游 inbound 原樣跑通：LINE 傳訊能在 side chat 收到 |
-| 0.5 協定驗證 | 在 Worker 上做最小原型：送一張圖到測試 side chat；訂閱並讀回答直到完成；量測 Durable Object 維持 300 秒連線的行為 | 圖片能讓 Muse 看到並回答；Worker 能讀回完整回答文字 |
+| 0.5 協定驗證 ✅ | 在 Worker 上做最小原型：送一張圖到測試 side chat；訂閱並讀回答直到完成；量測 Durable Object 維持 300 秒連線的行為 | 圖片能讓 Muse 看到並回答；Worker 能讀回完整回答文字 |
 | 1. Outbound 基礎 | `replyToken`、`LINE_CHANNEL_ACCESS_TOKEN`、`src/line/api.ts`、`send.ts` 最小版；先用 curl 打 Push API 驗證 token | curl Push 成功；`send_line_message` 能送達擁有者 |
 | 2. 回覆層 | `reply.ts`、`turn.ts`、50 秒判定、尾標、切段、計數、佇列、轉交格式 | 1 對 1 文字來回尾標 `[Reply]`；人為延遲 55 秒改走 Push 且尾標正確 |
 | 3. 指令路由器 | 五個指令、Quick Reply 切換、白名單寫入 | `/chat` 切換後下一則訊息進新 side chat |

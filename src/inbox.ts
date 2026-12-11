@@ -7,6 +7,7 @@ import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
+import { probeSideChat, type ProbeInput } from './line/probe.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -575,6 +576,17 @@ export class Inbox extends DurableObject<MuseBindings> {
       type: 'test',
       text: 'MuseKnock test notification.',
     })
+  }
+
+  // Phase 0.5 protocol probe (temporary, admin only).
+  async probeLine(input: ProbeInput) {
+    const device = this.device
+    if (!device || !this.credentialStorageReady) return { error: 'device not configured' }
+    const target = this.queue.getActiveSideChat()
+    if (!target) return { error: 'no active side chat' }
+    const leases = await this.resolveLeases(device)
+    const vm = leases.find(lease => lease.vmId === target.vmId) ?? leases[0]
+    return probeSideChat(vm, device.nodeId, target.sessionId, input)
   }
 
   listSideChats() {
