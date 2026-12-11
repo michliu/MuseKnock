@@ -18,6 +18,9 @@ v1 原文保存在 `musenock-line-architecture-spec.v1.md`。v2 依據實際閱�
 | 8 | 尾標規則、Muse 轉交文字格式、主動通知的月份歸屬明確化 | v1 未定義 |
 | 9 | Secrets 名稱對齊上游（`MCP_TOKEN`、`MCP_RECOVERY_TOKEN`） | v1 寫 `MCP_READ_TOKEN`，上游不存在 |
 | 10 | 上游異動檔案改為 6 個；新增 Phase 0.5 協定驗證 | 圖片 `items`、回覆訂閱、多目的地都必須碰上游檔案 |
+| 11 | MCP 工具的 `to` 改為選填，預設送擁有者；可填 `me`、群組標籤或 ID；新增唯讀工具 `list_line_targets` | Muse 不知道也不應持有 LINE ID |
+| 12 | `line_allowed_groups` 新增 `label`；`/allow-group` 可指定標籤 | 讓 Muse 以名稱指定群組 |
+| 13 | Push 計數以 LINE 回報的當月用量與自有計數取大者 | 群組計數方式、後台手動群發都以 LINE 的實際數字為準 |
 
 ## 1. 文件目的與使用方式
 
@@ -128,7 +131,9 @@ flowchart LR
 | `POST https://api.line.me/v2/bot/chat/loading/start` | 輸入中動畫 | 僅 1 對 1；`loadingSeconds` 取 5 的倍數、最大 60 |
 | `GET https://api-data.line.me/v2/bot/message/{id}/content` | 取回使用者圖片 | 僅 1 對 1；超過 2 MiB 不轉圖 |
 | `GET https://api.line.me/v2/bot/group/{groupId}/member/{userId}` | 群組發言者顯示名 | 群組訊息轉給 Muse 前呼叫 |
-| `GET https://api.line.me/v2/bot/group/{groupId}/members/count` | 群組人數 | 對群組 Push 前呼叫，用於計數（第 8.2 節） |
+| `GET https://api.line.me/v2/bot/group/{groupId}/members/count` | 群組人數 | 對群組 Push 前呼叫，估算本次計數（第 8.2 節） |
+| `GET https://api.line.me/v2/bot/group/{groupId}/summary` | 群組名稱 | `/allow-group` 未指定標籤時，取群組名稱當預設標籤 |
+| `GET https://api.line.me/v2/bot/message/quota/consumption` | 當月已計數則數 | 每次 Push 前呼叫（第 8.2 節）；查詢本身不計費 |
 
 補充：LINE 官方規定 `replyToken` 須在收到 webhook 後一分鐘內使用且只能用一次。本架構的 50 秒是設計值，預留緩衝，程式與文件都不得寫成官方限制。各端點的細節（Content API 主機名、`loadingSeconds` 允許值、群組計數方式）實作前須以 LINE 官方文件再確認一次。
 
@@ -184,7 +189,7 @@ flowchart LR
 ```
 
 ```text
-[LINE 群組 {群組名稱或 groupId 末 6 碼}] {發言者顯示名}：
+[LINE 群組「{群組標籤}」] {發言者顯示名}：
 {使用者原文}
 ```
 
@@ -220,9 +225,11 @@ flowchart LR
 
 ### 8.2 Push 計數、上限與佇列
 
-- 計數存在 `push_counter` 表，以 Asia/Taipei 的自然月（`YYYY-MM`）為鍵。跨月時查無該月紀錄即視為 0，不另開排程。
+- 自有計數存在 `line_push_counter` 表，以 Asia/Taipei 的自然月（`YYYY-MM`）為鍵。跨月時查無該月紀錄即視為 0，不另開排程。
 - 月份以**實際送出 Push 的時間**判定，回覆與主動通知都一樣。
-- 每次 Push 的計數增量：對使用者為 1；對群組 / 多人聊天為成員數（呼叫成員數 API）。一次 Push 內有多個 message 物件，仍依收件人數計算。【待確認：依 LINE 官方文件核實】
+- 每次 Push 前呼叫 LINE 的 quota consumption API 取得 `totalUsage`，`used = max(自有計數, totalUsage)`。查詢失敗時只用自有計數，並記 log。
+- 本次增量的估算：對使用者為 1；對群組為成員數（members/count API），查不到時以 1 計。實際計法以 LINE 回報的 `totalUsage` 為準，下一次 Push 前會自動校正。
+- 送出成功後，自有計數設為 `used + 增量`，尾標的 `N` 用這個值。
 - 送出前檢查 `used + 增量 ≤ 180`，不成立就不送：
   - 回覆情境：在對應 side chat 留一筆「本月 Push 已滿，此回答未送達 LINE」，原文不重送。
   - 主動通知：寫入 `push_queue`，下個月第一次觸發計數檢查時依序補送。同時在 side chat 留一筆「本月 Push 已滿，已排入下月佇列」。
@@ -257,7 +264,7 @@ Muse 回答中以下列格式標記豐富 UI：
 |---|---|
 | `/chat` | 列出已註冊的 side chat，附 Quick Reply 一鍵切換 |
 | `/chat <編號／標籤／URL>` | 切換「目前所在聊天」綁定的 side chat；給 URL 時先以上游驗證流程確認 side chat 存在再註冊 |
-| `/allow-group` | 許可目前所在群組，寫入 `allowed_groups`；在 1 對 1 中使用則回覆「請在群組中使用」 |
+| `/allow-group [標籤]` | 許可目前所在群組，寫入 `line_allowed_groups`；未給標籤時用群組名稱。標籤與其他群組重複時拒絕並請擁有者換名。在 1 對 1 中使用則回覆「請在群組中使用」 |
 | `/disallow-group` | 移除目前所在群組的白名單紀錄，立即生效 |
 | `/help` | 回覆指令一覽 |
 
@@ -267,13 +274,25 @@ Muse 回答中以下列格式標記豐富 UI：
 
 主動通知是反方向流程：Muse 在 side chat 中呼叫下列工具。三個工具皆為 admin 角色限定，read 角色呼叫應被拒絕。工具一律走 Push，計數與上限照第 8.2 節。
 
-`to` 驗證：只允許 `LINE_OWNER_USER_ID` 或 `allowed_groups` 中的 groupId，其他一律拒絕，錯誤訊息不透露白名單內容。
+`to` 的解析（三個工具共用）：
+
+| `to` | 解析結果 |
+|---|---|
+| 省略或 `me` | `LINE_OWNER_USER_ID` |
+| 群組標籤（如 `家人`） | `line_allowed_groups` 中標籤相同的 groupId，比對時忽略大小寫與前後空白 |
+| `U…` / `C…` / `R…` ID | 原值，但必須是擁有者或已許可的群組 |
+
+解析不到或不在白名單一律拒絕，錯誤訊息不透露白名單內容。Muse 不需要、也不應該知道任何 LINE ID。
+
+### 10.0 `list_line_targets`
+
+唯讀工具，read 與 admin 角色皆可呼叫。回傳可送達的對象：`[{ to: 'me', type: 'user' }, { to: '家人', type: 'group' }, …]`，不含任何 LINE ID。
 
 ### 10.1 `send_line_message`
 
 ```ts
 {
-  to: string,          // 擁有者 userId 或已許可的 groupId
+  to?: string,         // 省略 = me；或群組標籤、ID（見上表）
   text: string,        // 1–5000 字；超過由發送層切段
   quickReply?: { label: string, text: string }[]   // 最多 13 項
 }
@@ -283,7 +302,7 @@ Muse 回答中以下列格式標記豐富 UI：
 
 ```ts
 {
-  to: string,
+  to?: string,
   cards: {             // 1–10 張；多於 1 張時轉成 carousel
     title: string,
     description?: string,
@@ -300,7 +319,7 @@ Muse 回答中以下列格式標記豐富 UI：
 
 ```ts
 {
-  to: string,
+  to?: string,
   title: string,
   address: string,
   latitude: number,
@@ -327,6 +346,7 @@ CREATE TABLE line_bindings (
 
 CREATE TABLE line_allowed_groups (
   group_id   TEXT PRIMARY KEY,
+  label      TEXT NOT NULL UNIQUE COLLATE NOCASE,
   allowed_by TEXT NOT NULL,
   allowed_at INTEGER NOT NULL     -- epoch ms
 );
@@ -441,7 +461,7 @@ CREATE TABLE line_push_queue (
 - [ ] 1 對 1 圖片 2 MiB 內能轉給 Muse 並得到回答
 - [ ] 1 對 1 圖片超過 2 MiB 時改傳文字說明，不轉圖
 - [ ] 人為延遲至 55 秒，回覆改走 Push，尾標為 `[Push N/180]` 且 `N` 正確遞增
-- [ ] 對群組 Push 時，`N` 依群組人數遞增
+- [ ] 對群組 Push 時，`N` 依群組人數遞增，且下一次 Push 前與 LINE 回報的用量一致
 - [ ] 長文超過 5,000 字自動切成多則；超過 5 則時最後一則註明未送完
 - [ ] Push 累計達 180 後停止 Push、Reply 照常、side chat 留有「本月 Push 已滿」紀錄；主動通知進入佇列並於下月補送
 - [ ] Muse 回答逾 300 秒未完成時，依第 8.1 節處理且不重送
@@ -452,6 +472,8 @@ CREATE TABLE line_push_queue (
 - [ ] 在未許可群組中 `/allow-group` 可執行，之後該群組才開始回覆；`/disallow-group` 後立即停止
 - [ ] 非擁有者傳訊與下指令一律無回應
 - [ ] `send_line_message` 主動通知能送達擁有者與已許可群組；`to` 為其他對象時被拒絕
+- [ ] `send_line_message` 省略 `to` 時送給擁有者；`to` 填群組標籤時送到該群組
+- [ ] `list_line_targets` 列出 `me` 與已許可群組的標籤，不含任何 LINE ID
 - [ ] `send_line_cards` 卡片正確顯示標題、說明、按鈕與圖片
 - [ ] `send_line_location` Location 卡片位置正確
 - [ ] 回答含 `line-ui` 區塊時轉成卡片，且 50 秒內走 Reply
