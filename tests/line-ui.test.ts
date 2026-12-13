@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { answerMessages, cardsInput, cardsMessage, locationMessage } from '../src/line/ui.ts'
-import { routeEvents } from '../src/line/inbound.ts'
+import { routeEvents, type LineEvent } from '../src/line/inbound.ts'
 import { imageLimit, imageRelay, imageText, tooLargeText, unsupportedText, unavailableText } from '../src/line/image.ts'
 
 const card = { title: '台北 101', description: '觀景台', imageUrl: 'https://example.com/a.jpg', actions: [
@@ -96,4 +96,28 @@ test('1:1 images from the owner are routed with only the message ID; others are 
   const envelope = JSON.parse(routed.relayed[0].text)
   assert.deepEqual(envelope.image, { messageId: 'm1' })
   assert.equal(envelope.relay, '')
+})
+
+test('1:1 locations from the owner become text for Muse; groups, strangers and bad coordinates are ignored', () => {
+  const owner = 'U' + 'a'.repeat(32)
+  const group = 'C' + 'c'.repeat(32)
+  const location = (source: LineEvent['source'], id: string, extra: Partial<NonNullable<LineEvent['message']>>): LineEvent => ({
+    type: 'message', webhookEventId: 'E' + id, replyToken: 'rt', source,
+    message: { type: 'location', id, ...extra },
+  })
+  const full = { title: '台北101', address: '台北市信義區信義路五段7號', latitude: 25.0339639, longitude: 121.5644722 }
+  const routed = routeEvents({ LINE_OWNER_USER_ID: owner }, [
+    location({ type: 'user', userId: owner }, 'm1', full),
+    location({ type: 'user', userId: owner }, 'm2', { latitude: 25, longitude: 121.5 }),
+    location({ type: 'user', userId: owner }, 'm3', { title: 'no coords' }),
+    location({ type: 'user', userId: owner }, 'm3b', { latitude: 91, longitude: 0 }),
+    location({ type: 'user', userId: 'U' + 'b'.repeat(32) }, 'm4', full),
+    location({ type: 'group', groupId: group, userId: owner }, 'm5', full),
+  ], 1)
+  assert.equal(routed.relayed.length, 2)
+  assert.equal(routed.groupCandidates.length, 0)
+  assert.equal(routed.relayed[0].loadingFor, owner)
+  assert.equal(JSON.parse(routed.relayed[0].text).relay,
+    '[LINE 1對1] 使用者分享了位置\n名稱：台北101\n地址：台北市信義區信義路五段7號\n座標：25.0339639, 121.5644722')
+  assert.equal(JSON.parse(routed.relayed[1].text).relay, '[LINE 1對1] 使用者分享了位置\n座標：25, 121.5')
 })

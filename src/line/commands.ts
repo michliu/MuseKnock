@@ -2,7 +2,7 @@
 import type { LineMessage } from './api.ts'
 import { quickReply } from './send.ts'
 
-export type CommandName = 'chat' | 'allow-group' | 'disallow-group' | 'help' | 'unknown'
+export type CommandName = 'chat' | 'allow-group' | 'disallow-group' | 'status' | 'help' | 'unknown'
 
 export type Command = {
   name: CommandName
@@ -15,6 +15,18 @@ export type Command = {
 
 export type SideChatEntry = { name: string; sessionId: string }
 
+/** What /status reports (spec 9). `lineUsage` is null when LINE's quota API failed. */
+export type StatusInfo = {
+  pushUsed: number
+  lineUsage: number | null
+  cap: number
+  sideChat: string | null
+  pendingReady: number
+  pendingWriting: number
+  queuedPushes: number
+  breaker: 'disabled' | 'invalid' | 'open' | 'closed'
+}
+
 export type CommandOps = {
   listChats(): SideChatEntry[]
   /** The side chat the given LINE chat currently delivers to. */
@@ -24,9 +36,10 @@ export type CommandOps = {
   groupName(groupId: string): Promise<string | null>
   allowGroup(groupId: string, label: string): 'ok' | 'label_taken'
   disallowGroup(groupId: string): boolean
+  status(chatId: string): Promise<StatusInfo>
 }
 
-const commands = new Set<CommandName>(['chat', 'allow-group', 'disallow-group', 'help'])
+const commands = new Set<CommandName>(['chat', 'allow-group', 'disallow-group', 'status', 'help'])
 const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
 const labelPattern = /^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._-]{0,19}$/u
 
@@ -46,6 +59,7 @@ export const helpText = [
   '/chat <編號、名稱或 side chat 網址>：切換這個聊天要送去的 side chat',
   '/allow-group [標籤]：在群組中使用，允許這個群組連動',
   '/disallow-group：在群組中使用，取消這個群組的連動',
+  '/status：查看本月 Push 用量、side chat 與待處理狀態',
   '/help：顯示這份說明',
 ].join('\n')
 
@@ -98,6 +112,25 @@ async function allowGroup(cmd: Command, ops: CommandOps): Promise<LineMessage[]>
   return [text(`已允許這個群組連動，標籤為「${label}」。在群組中提及 @Muse 才會轉給 Muse。`)]
 }
 
+const breakerText: Record<StatusInfo['breaker'], string> = {
+  disabled: '未啟用',
+  invalid: '設定無效',
+  open: '已跳開（投遞暫停）',
+  closed: '正常',
+}
+
+export function statusText(info: StatusInfo): string {
+  const line = info.lineUsage === null ? '查詢失敗' : `${info.lineUsage}`
+  return [
+    '目前狀態：',
+    `本月 Push：${info.pushUsed}/${info.cap}（LINE 回報 ${line}）`,
+    `這個聊天的 side chat：${info.sideChat ?? '未設定'}`,
+    `待取回回答：${info.pendingReady} 篇可取回${info.pendingWriting ? `、${info.pendingWriting} 篇還在寫` : ''}`,
+    `排隊中的主動通知：${info.queuedPushes} 則`,
+    `斷路器：${breakerText[info.breaker]}`,
+  ].join('\n')
+}
+
 export async function runCommand(cmd: Command, ops: CommandOps): Promise<LineMessage[]> {
   switch (cmd.name) {
     case 'chat':
@@ -107,6 +140,8 @@ export async function runCommand(cmd: Command, ops: CommandOps): Promise<LineMes
     case 'disallow-group':
       if (cmd.chatType === 'user') return [text('請在群組中使用 /disallow-group。')]
       return [text(ops.disallowGroup(cmd.chatId) ? '已取消這個群組的連動。' : '這個群組原本就沒有連動。')]
+    case 'status':
+      return [text(statusText(await ops.status(cmd.chatId)))]
     case 'help':
       return [text(helpText)]
     default:

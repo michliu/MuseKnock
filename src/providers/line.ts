@@ -26,6 +26,10 @@ const webhook = z.object({
           id: z.string(),
           type: z.string(),
           text: z.string().optional(),
+          title: z.string().max(1000).optional(),
+          address: z.string().max(1000).optional(),
+          latitude: z.number().optional(),
+          longitude: z.number().optional(),
           mention: z
             .object({
               mentionees: z.array(

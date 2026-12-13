@@ -21,6 +21,7 @@ v1 原文保存在 `musenock-line-architecture-spec.v1.md`。v2 依據實際閱�
 | 11 | MCP 工具的 `to` 改為選填，預設送擁有者；可填 `me`、群組標籤或 ID；新增唯讀工具 `list_line_targets` | Muse 不知道也不應持有 LINE ID |
 | 12 | `line_allowed_groups` 新增 `label`；`/allow-group` 可指定標籤 | 讓 Muse 以名稱指定群組 |
 | 13 | Push 計數以 LINE 回報的當月用量與自有計數取大者 | 群組計數方式、後台手動群發都以 LINE 的實際數字為準 |
+| 14 | 新增 `/status` 指令、擁有者專用圖文選單、1 對 1 位置訊息轉交（Phase 6） | 狀態只能從 Worker 查；指令要記；Muse 無法得知使用者所在位置 |
 
 ## 1. 文件目的與使用方式
 
@@ -180,6 +181,7 @@ flowchart LR
    - 群組 / 多人聊天：`allowed_groups` 有紀錄，且訊息提及 `@Muse` 或 `@Bot`，兩者都成立才繼續。提及判定優先用 LINE 事件的 `mention` 欄位，比對 bot 自身 userId；文字比對只作備援。
 5. 群組文字訊息先呼叫 Group Member Profile API 取得發言者顯示名。
 6. 圖片事件僅限 1 對 1。群組圖片直接忽略，不呼叫 Content API、不轉 Muse、不顯示 Loading Animation。
+   位置訊息（`message.type = location`）同樣僅限 1 對 1，轉成文字交給 Muse（格式見第 7.2 節）；群組位置訊息忽略。
 7. 1 對 1 先呼叫 Loading Animation（`loadingSeconds = 60`），再排入 inbox。目的地查 `bindings`，查不到時用 `is_default = 1` 的 side chat。
 
 ### 7.2 轉交給 Muse 的文字格式
@@ -192,6 +194,15 @@ flowchart LR
 ```text
 [LINE 群組「{群組標籤}」] {發言者顯示名}：
 {使用者原文}
+```
+
+1 對 1 位置訊息（`title`、`address` 為 LINE 選填欄位，沒有就省略該行）：
+
+```text
+[LINE 1對1] 使用者分享了位置
+名稱：{title}
+地址：{address}
+座標：{latitude}, {longitude}
 ```
 
 - 不再轉交原始事件 JSON。
@@ -300,10 +311,17 @@ Muse 回答中以下列格式標記豐富 UI：
 | `/chat <編號／標籤／URL>` | 切換「目前所在聊天」綁定的 side chat；給 URL 時先以上游驗證流程確認 side chat 存在再註冊 |
 | `/allow-group [標籤]` | 許可目前所在群組，寫入 `line_allowed_groups`；未給標籤時用群組名稱。標籤與其他群組重複時拒絕並請擁有者換名。在 1 對 1 中使用則回覆「請在群組中使用」 |
 | `/disallow-group` | 移除目前所在群組的白名單紀錄，立即生效 |
+| `/status` | 回覆狀態：本月 Push 用量（自有計數與 LINE 回報值）、目前聊天綁定的 side chat、此聊天待取回的回答數、排隊中的主動通知數、斷路器狀態。查 LINE 用量失敗時該欄顯示「查詢失敗」，其餘照常 |
 | `/help` | 回覆指令一覽 |
 | `取回回答`（不加斜線） | 取回暫存的慢回答，規則見第 8.1 節；群組中任何成員可用 |
 
 非擁有者送出任何指令一律忽略，不回覆、不報錯。
+
+圖文選單（Phase 6）：
+
+- 2500×843 單列四格，依序為「取回回答」「切換對話」「狀態」「說明」（圖片由 `scripts/line-richmenu-image.py` 產生，存於 `scripts/assets/line-richmenu.png`），動作是 message action，分別送出 `取回回答`、`/chat`、`/status`、`/help`，因此沿用既有的指令與取回路徑，Worker 不需處理 postback。
+- 只連結給擁有者（`POST /v2/bot/user/{LINE_OWNER_USER_ID}/richmenu/{richMenuId}`），不設為全體預設，其他好友看不到。圖文選單只在 1 對 1 顯示。
+- 由本機腳本 `scripts/line-richmenu.ts` 建立：產生選單物件、上傳圖片（PNG，1 MB 內）、連結擁有者，並刪除先前由此腳本建立的舊選單。腳本從 `.dev.vars` 讀 token，不進 Worker。
 
 實作方式：
 
@@ -481,10 +499,11 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 | `src/line/turn.ts` | `muse_turn.py` 的 TypeScript 移植 |
 | `src/line/send.ts` | 切段、尾標、Reply / Push 判定、計數、佇列 |
 | `src/line/ui.ts` | `line-ui` 解析與 Flex / Location / Quick Reply 轉換 |
-| `src/line/commands.ts` | 五個斜線指令 |
+| `src/line/commands.ts` | 斜線指令（含 `/status`） |
 | `src/line/groups.ts` | 白名單、顯示名、成員數、per-group 綁定 |
 | `src/line/api.ts` | LINE Messaging API 的薄封裝 |
 | `src/line/state.ts` | 第 11 節五張表與存取；上游 `src/store.ts` 不修改 |
+| `scripts/line-richmenu.ts` | 本機腳本：建立擁有者專用圖文選單（第 9 節） |
 
 ## 14. 實作順序
 
@@ -497,6 +516,7 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 | 3. 指令路由器 | 五個指令、Quick Reply 切換、白名單寫入 | `/chat` 切換後下一則訊息進新 side chat |
 | 4. 群組支援 | 雙閘門、顯示名、per-group 綁定、群組圖片忽略、群組 Push 依人數計數 | 未許可群組 `@Muse` 不回；許可群組未 `@` 不回 |
 | 5. 豐富 UI 與圖片 | `line-ui` 轉換、`send_line_cards`、`send_line_location`、1 對 1 圖片轉發 | 卡片與 Location 在 50 秒內走 Reply 正確顯示；圖片能得到回答 |
+| 6. 狀態、選單與位置 | `/status`、`scripts/line-richmenu.ts`、1 對 1 位置訊息轉交 | `/status` 數字正確；選單四格可用；分享位置後 Muse 能依位置回答 |
 
 ## 15. 部署與驗收
 
@@ -538,3 +558,6 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 - [x] 回答含 `line-ui` 區塊時轉成卡片，且 50 秒內走 Reply（實機）
 - [x] 驗簽失敗的 webhook 回 401 且不進佇列；重複 `webhookEventId` 不重複投遞（401 實機（curl）；去重為上游測試）
 - [x] read 角色呼叫 `send_line_*` 被拒絕（整合測試）
+- [ ] `/status` 回覆本月 Push 用量、目前 side chat、待取回回答數、排隊通知數與斷路器狀態；非擁有者無回應
+- [ ] 圖文選單只出現在擁有者的 1 對 1 聊天，四格分別觸發取回回答、`/chat`、`/status`、`/help`
+- [ ] 1 對 1 分享位置後，Muse 收到含名稱、地址、座標的文字並據以回答；群組位置訊息忽略
