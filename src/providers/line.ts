@@ -72,10 +72,11 @@ export async function line(
     event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
   )
   if (twoWay(env)) {
-    const { relayed, commands, groupCandidates, retrievals } = routeEvents(env, parsed.data.events, Date.now())
+    const { relayed, commands, groupCandidates, retrievals, leftGroups } = routeEvents(env, parsed.data.events, Date.now())
+    for (const groupId of leftGroups) await inbox(env).lineGroupLeft(groupId)
     for (const command of commands) await inbox(env).runLineCommand(command)
     for (const retrieval of retrievals) await inbox(env).retrieveLineAnswer(retrieval)
-    const routed = [...relayed, ...(await relayGroups(env, groupCandidates, (ids) => inbox(env).lineGroupLabels(ids)))]
+    const routed = [...relayed, ...(await relayGroups(env, groupCandidates, (items) => inbox(env).admitGroupMessages(items)))]
     await Promise.all(
       [...new Set(routed.flatMap((event) => (event.loadingFor ? [event.loadingFor] : [])))].map((chatId) =>
         // The loading animation is cosmetic: never let it fail the webhook.

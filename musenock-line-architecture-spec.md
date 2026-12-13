@@ -22,6 +22,7 @@ v1 原文保存在 `musenock-line-architecture-spec.v1.md`。v2 依據實際閱�
 | 12 | `line_allowed_groups` 新增 `label`；`/allow-group` 可指定標籤 | 讓 Muse 以名稱指定群組 |
 | 13 | Push 計數以 LINE 回報的當月用量與自有計數取大者 | 群組計數方式、後台手動群發都以 LINE 的實際數字為準 |
 | 14 | 新增 `/status` 指令、擁有者專用圖文選單、1 對 1 位置訊息轉交（Phase 6） | 狀態只能從 Worker 查；指令要記；Muse 無法得知使用者所在位置 |
+| 15 | 群組使用頻率限制；官方帳號離開群組時自動清除該群組設定（Phase 7） | 許可群組的所有成員都能觸發 Muse；被移出的群組仍留在白名單與 `list_line_targets` |
 
 ## 1. 文件目的與使用方式
 
@@ -224,6 +225,8 @@ flowchart LR
 - 群組不顯示 Loading Animation；圖片與其他非文字訊息直接忽略，不呼叫 Content API。
 - 群組預設送到上游選定的 active side chat；在群組內執行 `/chat` 可綁定該群組專屬的 side chat。
 - `room`（多人聊天室）不在範圍內，一律忽略。
+- **頻率限制（Phase 7，定版值）**：通過白名單與提及檢查的群組訊息，再依 60 秒滑動視窗計數：同一群組最多 8 則、同一成員最多 3 則。擁有者不受限制，也不計入。超過的訊息直接忽略，不回應、不轉給 Muse，只記一筆不含內容與 ID 的 log。被擋的訊息不計入次數。計數存在 `line_group_hits`，只存群組 ID、成員 ID 與時間，超過視窗即刪除。指令與「取回回答」不受此限制。
+- **離開群組（Phase 7）**：收到 `leave` 事件（官方帳號被移出或群組解散）時，自動清除該群組的白名單紀錄、side chat 綁定、待取回回答、排隊中的主動通知與頻率計數；已在佇列中的訊息因投遞前會再查白名單，也不會送進 Muse。之後若再被邀回，須重新 `/allow-group`。
 
 ## 8. 出站流程：Muse 到 LINE
 
@@ -392,7 +395,7 @@ Muse 回答中以下列格式標記豐富 UI：
 
 ## 11. 資料模型
 
-狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列七張表（`line_guided_chats` 於 Phase 5、`line_pending_answers` 於 2026-12-13 慢回答修訂加入）。不存對話全文、不存圖片本體。
+狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列八張表（`line_guided_chats` 於 Phase 5、`line_pending_answers` 於 2026-12-13 慢回答修訂、`line_group_hits` 於 Phase 7 加入）。不存對話全文、不存圖片本體。
 
 ```sql
 CREATE TABLE line_bindings (
@@ -444,6 +447,12 @@ CREATE TABLE line_pending_answers ( -- 待「取回回答」的回答（第 8.1 
 CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（第 8.5 節）
   side_chat_id TEXT PRIMARY KEY,
   guided_at    INTEGER NOT NULL
+);
+
+CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節），只保留 60 秒內的紀錄
+  group_id TEXT NOT NULL,
+  user_id  TEXT NOT NULL,           -- 查不到發言者時為空字串
+  at       INTEGER NOT NULL
 );
 ```
 
@@ -502,7 +511,7 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 | `src/line/commands.ts` | 斜線指令（含 `/status`） |
 | `src/line/groups.ts` | 白名單、顯示名、成員數、per-group 綁定 |
 | `src/line/api.ts` | LINE Messaging API 的薄封裝 |
-| `src/line/state.ts` | 第 11 節五張表與存取；上游 `src/store.ts` 不修改 |
+| `src/line/state.ts` | 第 11 節各表與存取；上游 `src/store.ts` 不修改 |
 | `scripts/line-richmenu.ts` | 本機腳本：建立擁有者專用圖文選單（第 9 節） |
 
 ## 14. 實作順序
@@ -517,6 +526,7 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 | 4. 群組支援 | 雙閘門、顯示名、per-group 綁定、群組圖片忽略、群組 Push 依人數計數 | 未許可群組 `@Muse` 不回；許可群組未 `@` 不回 |
 | 5. 豐富 UI 與圖片 | `line-ui` 轉換、`send_line_cards`、`send_line_location`、1 對 1 圖片轉發 | 卡片與 Location 在 50 秒內走 Reply 正確顯示；圖片能得到回答 |
 | 6. 狀態、選單與位置 | `/status`、`scripts/line-richmenu.ts`、1 對 1 位置訊息轉交 | `/status` 數字正確；選單四格可用；分享位置後 Muse 能依位置回答 |
+| 7. 群組強化 | 群組頻率限制、`leave` 事件清除群組設定 | 成員連續提及超過上限時不回；移出官方帳號後 `list_line_targets` 不再列出該群組 |
 
 ## 15. 部署與驗收
 
@@ -532,7 +542,7 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 
 ### 15.2 驗收清單
 
-2026-12-13 驗收結果（Phase 6 於 2026-12-14 補驗）：`[x]` 為已通過，括號註明驗證方式；`[ ]` 為尚未在實機驗證。
+2026-12-13 驗收結果（Phase 6、7 於 2026-12-14 補驗）：`[x]` 為已通過，括號註明驗證方式；`[ ]` 為尚未在實機驗證。
 
 - [x] 1 對 1 文字來回正常，回答自動送回 LINE，尾標為 `[Reply]`（實機）
 - [x] 1 對 1 圖片 2 MiB 內能轉給 Muse 並得到回答（實機）
@@ -561,3 +571,5 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 - [x] `/status` 回覆本月 Push 用量、目前 side chat、待取回回答數、排隊通知數與斷路器狀態；非擁有者無回應（實機（擁有者）；非擁有者為整合測試）
 - [x] 圖文選單只出現在擁有者的 1 對 1 聊天，四格分別觸發取回回答、`/chat`、`/status`、`/help`（實機；只連結擁有者，其他好友未實機確認）
 - [x] 1 對 1 分享位置後，Muse 收到含名稱、地址、座標的文字並據以回答；群組位置訊息忽略（實機（1 對 1）；群組忽略為單元測試）
+- [x] 群組成員 60 秒內提及第 4 次起不回應，群組合計第 9 次起不回應；擁有者不受限制（實機（成員上限、擁有者豁免）；群組合計上限為整合測試）
+- [x] 官方帳號被移出群組後，該群組自 `list_line_targets` 消失，對其主動通知被拒絕；再邀回需重新 `/allow-group`（實機（清單消失）；拒絕通知為整合測試）

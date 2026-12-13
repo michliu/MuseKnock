@@ -67,6 +67,12 @@ export class LineState {
         messages  TEXT NOT NULL,
         queued_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS line_group_hits (
+        group_id TEXT NOT NULL,
+        user_id  TEXT NOT NULL,
+        at       INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS line_group_hits_by_group ON line_group_hits (group_id, at);
     `)
   }
 
@@ -204,6 +210,31 @@ export class LineState {
       groupId, label.trim(), by, now,
     )
     return 'ok'
+  }
+
+  /**
+   * Group rate limit (spec 7.4): records the hit and returns true when the group and the
+   * member are both under their limits within the window; otherwise records nothing.
+   */
+  admitGroupHit(groupId: string, userId: string, now: number, limits: { windowMs: number; perGroup: number; perMember: number }) {
+    this.sql.exec('DELETE FROM line_group_hits WHERE at <= ?', now - limits.windowMs)
+    const row = this.sql.exec<{ total: number; mine: number }>(
+      `SELECT COUNT(*) AS total, COALESCE(SUM(user_id = ?), 0) AS mine FROM line_group_hits WHERE group_id = ?`,
+      userId, groupId,
+    ).toArray()[0]
+    if ((row?.total ?? 0) >= limits.perGroup || (row?.mine ?? 0) >= limits.perMember) return false
+    this.sql.exec('INSERT INTO line_group_hits (group_id, user_id, at) VALUES (?, ?, ?)', groupId, userId, now)
+    return true
+  }
+
+  /** The bot left or was removed from a group (spec 7.4): forget everything about it. */
+  forgetGroup(groupId: string) {
+    const wasAllowed = this.disallowGroup(groupId)
+    this.sql.exec('DELETE FROM line_bindings WHERE line_id = ?', groupId)
+    this.sql.exec('DELETE FROM line_pending_answers WHERE line_id = ?', groupId)
+    this.sql.exec('DELETE FROM line_push_queue WHERE line_id = ?', groupId)
+    this.sql.exec('DELETE FROM line_group_hits WHERE group_id = ?', groupId)
+    return wasAllowed
   }
 
   disallowGroup(groupId: string) {

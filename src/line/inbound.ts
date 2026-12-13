@@ -85,6 +85,8 @@ export type Routed = {
   commands: Command[]
   groupCandidates: GroupCandidate[]
   retrievals: Retrieval[]
+  /** Groups the bot left or was removed from (`leave` events). */
+  leftGroups: string[]
 }
 
 /** Removes the bot's own @mentions (isSelf) from the text; null when the bot is not mentioned. */
@@ -124,9 +126,13 @@ function chatOf(source: LineEvent['source']): { chatId: string; chatType: Comman
 
 export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: number): Routed {
   const owner = env.LINE_OWNER_USER_ID
-  const routed: Routed = { relayed: [], commands: [], groupCandidates: [], retrievals: [] }
+  const routed: Routed = { relayed: [], commands: [], groupCandidates: [], retrievals: [], leftGroups: [] }
   if (!owner) return routed
   for (const event of events) {
+    if (event.type === 'leave') {
+      if (event.source?.type === 'group' && event.source.groupId) routed.leftGroups.push(event.source.groupId)
+      continue
+    }
     if (event.type !== 'message' || !event.message) continue
     const source = event.source
     const chat = chatOf(source)

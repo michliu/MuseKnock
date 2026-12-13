@@ -4,20 +4,25 @@ import type { GroupCandidate, LineEnvelope, RoutedEvent } from './inbound.ts'
 
 const fallbackName = '群組成員'
 
+/** Per group and per member, owner exempt (spec 7.4). Excess messages are dropped silently. */
+export const groupRateLimit = { windowMs: 60_000, perGroup: 8, perMember: 3 }
+
+export type GroupAdmission = { eventId: string; groupId: string; userId?: string }
+
 export function groupRelay(label: string, speaker: string, text: string) {
   return `[LINE 群組「${label}」] ${speaker}：${text}`
 }
 
-/** Keeps candidates from allowed groups and wraps them for delivery. No loading animation in groups. */
+/** Keeps admitted candidates (allowed group, under the rate limit) and wraps them for delivery. No loading animation in groups. */
 export async function relayGroups(
   env: LineBindings,
   candidates: GroupCandidate[],
-  /** Allowlist lookup (the Inbox Durable Object): labels of allowed groups only. */
-  allowedLabels: (groupIds: string[]) => Promise<Record<string, string>>,
+  /** Allowlist and rate-limit check (the Inbox Durable Object): event id to group label, admitted events only. */
+  admit: (items: GroupAdmission[]) => Promise<Record<string, string>>,
 ): Promise<RoutedEvent[]> {
   if (candidates.length === 0) return []
-  const labels = await allowedLabels([...new Set(candidates.map((c) => c.groupId))])
-  const allowed = candidates.filter((c) => labels[c.groupId])
+  const labels = await admit(candidates.map((c) => ({ eventId: c.eventId, groupId: c.groupId, userId: c.userId })))
+  const allowed = candidates.filter((c) => labels[c.eventId])
   return Promise.all(allowed.map(async (c) => {
     const speaker = c.userId ? await displayName(env, c.groupId, c.userId) : fallbackName
     const envelope: LineEnvelope = {
@@ -27,7 +32,7 @@ export async function relayGroups(
       lineType: 'group',
       replyToken: c.replyToken,
       receivedAt: c.receivedAt,
-      relay: groupRelay(labels[c.groupId], speaker, c.text),
+      relay: groupRelay(labels[c.eventId], speaker, c.text),
     }
     return { key: c.eventId, messageId: c.messageId, type: 'message', text: JSON.stringify(envelope) }
   }))
