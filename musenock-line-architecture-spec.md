@@ -319,7 +319,7 @@ Muse 回答中以下列格式標記豐富 UI：
 
 圖文選單（Phase 6）：
 
-- 2500×843 單列四格，依序為「取回回答」「切換對話」「狀態」「說明」（圖片由 `scripts/line-richmenu-image.py` 產生，存於 `scripts/assets/line-richmenu.png`），動作是 message action，分別送出 `取回回答`、`/chat`、`/status`、`/help`，因此沿用既有的指令與取回路徑，Worker 不需處理 postback。
+- 2500×843 單列四格，依序為「取回回答」「切換對話」「狀態」「說明」（版面為 `scripts/assets/line-richmenu.html`，紫色漸層風格；以 `scripts/line-richmenu-image.py` 用 headless Chrome 輸出 `scripts/assets/line-richmenu.png`），動作是 message action，分別送出 `取回回答`、`/chat`、`/status`、`/help`，因此沿用既有的指令與取回路徑，Worker 不需處理 postback。
 - 只連結給擁有者（`POST /v2/bot/user/{LINE_OWNER_USER_ID}/richmenu/{richMenuId}`），不設為全體預設，其他好友看不到。圖文選單只在 1 對 1 顯示。
 - 由本機腳本 `scripts/line-richmenu.ts` 建立：產生選單物件、上傳圖片（PNG，1 MB 內）、連結擁有者，並刪除先前由此腳本建立的舊選單。腳本從 `.dev.vars` 讀 token，不進 Worker。
 
