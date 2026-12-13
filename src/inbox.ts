@@ -18,6 +18,7 @@ import { converse } from './line/reply.ts'
 import { runCommand, type Command, type CommandOps } from './line/commands.ts'
 import { drainPushQueue, outcomeOf, replyWindow, resolveTarget, sendLine, textMessages, type Outbound, type QuickReplyInput } from './line/send.ts'
 import { LineState, pushMonthlyCap, taipeiMonth } from './line/state.ts'
+import { groupRateLimit, type GroupAdmission } from './line/groups.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -807,14 +808,29 @@ export class Inbox extends DurableObject<MuseBindings> {
     }
   }
 
-  /** Allowlist labels for the given groups; groups not allowed are absent. */
-  lineGroupLabels(groupIds: string[]): Record<string, string> {
-    const labels: Record<string, string> = {}
-    for (const id of groupIds) {
-      const label = this.line.groupLabel(id)
-      if (label) labels[id] = label
+  /**
+   * Group gate (spec 7.4): event id to group label for messages from allowed groups that
+   * are under the rate limit. The owner is exempt from the limit.
+   */
+  admitGroupMessages(items: GroupAdmission[]): Record<string, string> {
+    const admitted: Record<string, string> = {}
+    const now = Date.now()
+    for (const item of items) {
+      const label = this.line.groupLabel(item.groupId)
+      if (!label) continue
+      const owner = !!item.userId && item.userId === this.env.LINE_OWNER_USER_ID
+      if (!owner && !this.line.admitGroupHit(item.groupId, item.userId ?? '', now, groupRateLimit)) {
+        console.info('LINE group message rate-limited')
+        continue
+      }
+      admitted[item.eventId] = label
     }
-    return labels
+    return admitted
+  }
+
+  /** `leave` event: the bot is no longer in the group, so forget it (spec 7.4). */
+  lineGroupLeft(groupId: string) {
+    if (this.line.forgetGroup(groupId)) console.info('LINE group left; allowlist entry removed')
   }
 
   listLineTargets() {
