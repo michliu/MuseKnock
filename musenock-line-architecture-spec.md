@@ -46,6 +46,7 @@ in section 15.2 and report which items pass.
 | Push 每月上限 | 自設上限 `PUSH_MONTHLY_CAP = 180`；LINE 台灣免費方案硬上限為每月 200 則，保留 20 則緩衝 |
 | 群組圖片 | 一律不轉發。只有 1 對 1 且 2 MiB 內才轉給 Muse；群組圖片直接忽略 |
 | 回覆路徑 | 一般回覆由 Worker 訂閱 side chat 等待 Muse 回答；MCP 發送工具只供主動通知 |
+| 慢回答（2026-12-13 定版） | 回答 LINE 訊息不再改走 Push：快到 50 秒仍未完成時，用 replyToken 送「回答較長」通知與「取回回答」按鈕，完成的回答暫存，點按鈕時以新的 replyToken 免費送出（第 8.1 節） |
 
 Push 達上限時的行為：停止 Push、主動通知排隊等下個月、Reply 不受影響照常運作，並在對應的 Muse side chat 留一筆「本月 Push 已滿」紀錄，不得靜默丟棄訊息。
 
@@ -223,9 +224,20 @@ flowchart LR
 2. 送出 `/chat/stream`（文字或圖片）。
 3. 讀取事件串流，依 `muse_turn.py` 規則組合回答；回答完成後關閉連線。
 4. 最長等待 300 秒。逾時仍未完成：已收到的部分照送，最後一則註明「（回答未完成）」；完全沒收到則不送任何東西，只記 log。
-5. 完成時間減 `received_at`：
-   - ≤ 50 秒，且 `replyToken` 未使用：走 Reply，尾標 `[Reply]`。
-   - 否則走 Push，尾標 `[Push N/180]`，`N` 為送出後的當月累計值。
+5. 在 50 秒內完成，且 `replyToken` 未使用：走 Reply，尾標 `[Reply]`。
+6. 到 `received_at` + 45 秒（Reply 門檻減 5 秒緩衝）仍未完成：
+   - 立即用 `replyToken` 回「回答較長，完成後點「取回回答」即可取回。」，附 Quick Reply 按鈕「取回回答」，不加尾標。
+   - 回答完成後存入 `line_pending_answers`，**不 Push**。逾 300 秒則存已收到的部分並註明「（回答未完成）」；完全沒有回答時存「（Muse 沒有產生回答）」。
+7. 通知送不出去（例如 replyToken 已過期，常見於訊息在上游佇列排隊太久）時，退回舊規則：改走 Push，尾標 `[Push N/180]`，計數與上限照第 8.2 節。
+
+#### 取回回答
+
+- 文字完全等於「取回回答」（忽略前後空白）的訊息在 Worker 攔截，不送進 Muse。1 對 1 限擁有者；群組限已許可的群組，任何成員都可以點，因為回答屬於整個群組。
+- 有完成的回答：用這則訊息的 replyToken 送出最舊的一筆，尾標 `[Reply]`；還有其他待取回的回答時，最後一則再附「取回回答」按鈕。送出後刪除該筆。
+- 只有還在寫的回答：回「還在寫，請稍後再點一次。」並附按鈕。
+- 沒有任何待取回的回答：1 對 1 回「目前沒有待取回的回答。」；群組不回應，避免成員隨口打出這幾個字時產生雜訊。
+- 待取回的回答保留 24 小時後清除；side chat 內仍有完整回答可查。
+- 只有點按鈕或打出「取回回答」才會取回；傳其他訊息照常轉給 Muse，不會觸發取回，避免新問題的 replyToken 被舊回答用掉。
 
 同一 side chat 的回答以訂閱開始後的第一個 assistant 回答為準。
 
@@ -289,6 +301,7 @@ Muse 回答中以下列格式標記豐富 UI：
 | `/allow-group [標籤]` | 許可目前所在群組，寫入 `line_allowed_groups`；未給標籤時用群組名稱。標籤與其他群組重複時拒絕並請擁有者換名。在 1 對 1 中使用則回覆「請在群組中使用」 |
 | `/disallow-group` | 移除目前所在群組的白名單紀錄，立即生效 |
 | `/help` | 回覆指令一覽 |
+| `取回回答`（不加斜線） | 取回暫存的慢回答，規則見第 8.1 節；群組中任何成員可用 |
 
 非擁有者送出任何指令一律忽略，不回覆、不報錯。
 
@@ -361,7 +374,7 @@ Muse 回答中以下列格式標記豐富 UI：
 
 ## 11. 資料模型
 
-狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列六張表（第 6 張 `line_guided_chats` 於 Phase 5 加入）。不存對話全文、不存圖片本體。
+狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列七張表（`line_guided_chats` 於 Phase 5、`line_pending_answers` 於 2026-12-13 慢回答修訂加入）。不存對話全文、不存圖片本體。
 
 ```sql
 CREATE TABLE line_bindings (
@@ -400,6 +413,14 @@ CREATE TABLE line_push_queue (
   line_id    TEXT NOT NULL,
   messages   TEXT NOT NULL,        -- 已轉換好的 LINE message 物件 JSON
   queued_at  INTEGER NOT NULL
+);
+
+CREATE TABLE line_pending_answers ( -- 待「取回回答」的回答（第 8.1 節），保留 24 小時
+  webhook_event_id TEXT PRIMARY KEY,
+  line_id          TEXT NOT NULL,
+  messages         TEXT,             -- 已轉換好的 LINE message 物件 JSON；NULL 表示 Muse 還在寫
+  created_at       INTEGER NOT NULL,
+  ready_at         INTEGER
 );
 
 CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（第 8.5 節）
@@ -496,7 +517,9 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 - [x] 1 對 1 文字來回正常，回答自動送回 LINE，尾標為 `[Reply]`（實機）
 - [x] 1 對 1 圖片 2 MiB 內能轉給 Muse 並得到回答（實機）
 - [x] 1 對 1 圖片超過 2 MiB 時改傳文字說明，不轉圖（實機）
-- [x] 人為延遲至 55 秒，回覆改走 Push，尾標為 `[Push N/180]` 且 `N` 正確遞增（實機；以 `LINE_REPLY_WINDOW_MS=1000` 模擬逾時）
+- [ ] 回答超過 45 秒未完成時，先收到「回答較長」通知與「取回回答」按鈕；完成後點按鈕取回完整回答，尾標 `[Reply]`，且不消耗 Push
+- [ ] 回答還在寫時點「取回回答」，回「還在寫」並附按鈕；沒有待取回時 1 對 1 回「目前沒有待取回的回答」，群組不回應
+- [x] 人為延遲至 55 秒，回覆改走 Push，尾標為 `[Push N/180]` 且 `N` 正確遞增（實機；以 `LINE_REPLY_WINDOW_MS=1000` 模擬逾時。慢回答修訂後，只在「回答較長」通知送不出去時適用）
 - [ ] 對群組 Push 時，`N` 依群組人數遞增，且下一次 Push 前與 LINE 回報的用量一致（僅整合測試；實機未驗證人數計法）
 - [ ] 長文超過 5,000 字自動切成多則；超過 5 則時最後一則註明未送完（僅單元測試）
 - [ ] Push 累計達 180 後停止 Push、Reply 照常、side chat 留有「本月 Push 已滿」紀錄；主動通知進入佇列並於下月補送（僅整合測試）

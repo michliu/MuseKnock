@@ -31,6 +31,9 @@ export type ConverseOptions = {
   /** Called once Muse acknowledged the post, before waiting for the answer. */
   onPosted?: (outcome: Outcome) => void
   answerTimeoutMs: number
+  /** Called once, without waiting, when the answer is still unfinished at `slowAt` (epoch ms). */
+  slowAt?: number
+  onSlow?: () => void
   now?: () => number
 }
 
@@ -73,6 +76,7 @@ export async function converse(vm: Vm, nodeId: string, sessionId: string, option
       let postStatus: number | undefined
       let sentAt: number | undefined
       let lastKeepalive = now()
+      let slowFired = false
       let pending: ReturnType<typeof read> | undefined
       const finish = (complete: boolean): Conversation => ({ outcome, answer: tracker.answer(), complete })
 
@@ -81,6 +85,10 @@ export async function converse(vm: Vm, nodeId: string, sessionId: string, option
         if (sentAt !== undefined) {
           if (tracker.complete(t)) return finish(true)
           if (t - sentAt > options.answerTimeoutMs) return finish(false)
+        }
+        if (!slowFired && options.onSlow && options.slowAt !== undefined && t >= options.slowAt) {
+          slowFired = true
+          options.onSlow()
         }
         if (t - lastKeepalive >= keepaliveMs) {
           lastKeepalive = t

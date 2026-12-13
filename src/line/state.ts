@@ -3,6 +3,7 @@ import type { LineMessage } from './api.ts'
 
 export const pushMonthlyCap = 180
 const historyLifetime = 7 * 24 * 60 * 60 * 1000
+export const pendingLifetime = 24 * 60 * 60 * 1000
 const taipeiOffsetMs = 8 * 60 * 60 * 1000 // Asia/Taipei has no daylight saving time.
 
 export function taipeiMonth(t: number) {
@@ -15,7 +16,9 @@ export type Sql = {
   exec<T extends Record<string, any>>(query: string, ...bindings: any[]): { toArray(): T[] }
 }
 
-export type DeliveryOutcome = 'reply' | 'push' | 'cap_reached' | 'timeout' | 'no_answer' | 'failed'
+export type DeliveryOutcome = 'reply' | 'push' | 'cap_reached' | 'timeout' | 'no_answer' | 'failed' | 'deferred'
+
+export type PendingAnswer = { eventId: string; messages: LineMessage[] | null; createdAt: number }
 
 export class LineState {
   constructor(private readonly sql: Sql) {
@@ -47,6 +50,13 @@ export class LineState {
         used         INTEGER NOT NULL DEFAULT 0,
         last_push_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS line_pending_answers (
+        webhook_event_id TEXT PRIMARY KEY,
+        line_id          TEXT NOT NULL,
+        messages         TEXT,
+        created_at       INTEGER NOT NULL,
+        ready_at         INTEGER
+      );
       CREATE TABLE IF NOT EXISTS line_guided_chats (
         side_chat_id TEXT PRIMARY KEY,
         guided_at    INTEGER NOT NULL
@@ -75,6 +85,39 @@ export class LineState {
 
   prune(now: number) {
     this.sql.exec('DELETE FROM line_delivery_state WHERE received_at < ?', now - historyLifetime)
+    this.sql.exec('DELETE FROM line_pending_answers WHERE created_at < ?', now - pendingLifetime)
+  }
+
+  /** An answer Muse is still writing after the slow notice (spec 8.1). */
+  startPending(eventId: string, lineId: string, now: number) {
+    this.sql.exec(
+      `INSERT INTO line_pending_answers (webhook_event_id, line_id, created_at) VALUES (?, ?, ?)
+       ON CONFLICT (webhook_event_id) DO NOTHING`,
+      eventId, lineId, now,
+    )
+  }
+
+  finishPending(eventId: string, messages: LineMessage[], now: number) {
+    this.sql.exec(
+      'UPDATE line_pending_answers SET messages = ?, ready_at = ? WHERE webhook_event_id = ?',
+      JSON.stringify(messages), now, eventId,
+    )
+  }
+
+  dropPending(eventId: string) {
+    this.sql.exec('DELETE FROM line_pending_answers WHERE webhook_event_id = ?', eventId)
+  }
+
+  /** Oldest first. */
+  pendingFor(lineId: string): PendingAnswer[] {
+    return this.sql.exec<{ webhook_event_id: string; messages: string | null; created_at: number }>(
+      'SELECT webhook_event_id, messages, created_at FROM line_pending_answers WHERE line_id = ? ORDER BY created_at, webhook_event_id',
+      lineId,
+    ).toArray().map((row) => ({
+      eventId: row.webhook_event_id,
+      createdAt: row.created_at,
+      messages: row.messages === null ? null : JSON.parse(row.messages) as LineMessage[],
+    }))
   }
 
   beginDelivery(eventId: string, lineId: string, replyToken: string | undefined, receivedAt: number) {

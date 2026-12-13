@@ -2,6 +2,7 @@
 // wraps them in an envelope the Inbox delivers through the reply layer.
 import type { LineBindings } from './api.ts'
 import { parseCommand, type Command } from './commands.ts'
+import { retrieveKeyword } from './pending.ts'
 
 export type LineEvent = {
   webhookEventId: string
@@ -66,7 +67,21 @@ export type GroupCandidate = {
   text: string
 }
 
-export type Routed = { relayed: RoutedEvent[]; commands: Command[]; groupCandidates: GroupCandidate[] }
+/** A tap on 「取回回答」: answered by the Worker, never sent to Muse. */
+export type Retrieval = {
+  eventId: string
+  chatId: string
+  chatType: 'user' | 'group'
+  replyToken: string
+  receivedAt: number
+}
+
+export type Routed = {
+  relayed: RoutedEvent[]
+  commands: Command[]
+  groupCandidates: GroupCandidate[]
+  retrievals: Retrieval[]
+}
 
 /** Removes the bot's own @mentions (isSelf) from the text; null when the bot is not mentioned. */
 export function stripSelfMentions(message: NonNullable<LineEvent['message']>): string | null {
@@ -89,7 +104,7 @@ function chatOf(source: LineEvent['source']): { chatId: string; chatType: Comman
 
 export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: number): Routed {
   const owner = env.LINE_OWNER_USER_ID
-  const routed: Routed = { relayed: [], commands: [], groupCandidates: [] }
+  const routed: Routed = { relayed: [], commands: [], groupCandidates: [], retrievals: [] }
   if (!owner) return routed
   for (const event of events) {
     if (event.type !== 'message' || !event.message) continue
@@ -102,6 +117,15 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
     if (command) {
       // Anyone but the owner is ignored silently (spec 9).
       if (source?.userId === owner) routed.commands.push({ ...command, ...chat, replyToken: event.replyToken })
+      continue
+    }
+    // 「取回回答」 from the owner, or from anyone in a group (the allowlist is checked in the Inbox).
+    if (text.trim() === retrieveKeyword && event.replyToken
+      && (chat.chatType === 'group' || (chat.chatType === 'user' && chat.chatId === owner))) {
+      routed.retrievals.push({
+        eventId: event.webhookEventId, chatId: chat.chatId, chatType: chat.chatType,
+        replyToken: event.replyToken, receivedAt,
+      })
       continue
     }
     // Groups (spec 7): only text that @mentions the bot; images and rooms are ignored.

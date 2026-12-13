@@ -9,13 +9,14 @@ import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
 import { LineApiError, LineNotConfigured, lineApi, type LineBindings, type LineMessage } from './line/api.ts'
 import { imageRelay, type ImageRelay } from './line/image.ts'
+import { noAnswerText, notice, planRetrieve, retrieveButton, slowAt, slowNoticeText, stillWritingText, nothingPendingText } from './line/pending.ts'
 import { answerMessages, lineUiGuide, cardsMessage, locationMessage, withQuickReply, type CardInput, type LocationInput } from './line/ui.ts'
 
 const answerTimeoutMs = 300_000
-import { parseEnvelope, type LineEnvelope } from './line/inbound.ts'
+import { parseEnvelope, type LineEnvelope, type Retrieval } from './line/inbound.ts'
 import { converse } from './line/reply.ts'
 import { runCommand, type Command, type CommandOps } from './line/commands.ts'
-import { drainPushQueue, outcomeOf, resolveTarget, sendLine, textMessages, type Outbound, type QuickReplyInput } from './line/send.ts'
+import { drainPushQueue, outcomeOf, replyWindow, resolveTarget, sendLine, textMessages, type Outbound, type QuickReplyInput } from './line/send.ts'
 import { LineState, pushMonthlyCap } from './line/state.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
@@ -599,10 +600,13 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (envelope.image) relay = await imageRelay(this.env, envelope.image.messageId)
     const guided = line.claimGuide(sessionId, Date.now())
     let finished = false
+    let slowNotice: Promise<boolean> | undefined
     const conversation = await converse(vm, device.nodeId, sessionId, {
       message: guided ? `${lineUiGuide}\n\n${relay.message}` : relay.message,
       items: relay.items,
       answerTimeoutMs,
+      slowAt: slowAt(envelope.receivedAt, replyWindow(this.env)),
+      onSlow: () => { slowNotice = this.sendSlowNotice(envelope) },
       onPosted: (outcome) => {
         finished = true
         queue.finish(event.id, event.attempt, outcome)
@@ -611,14 +615,21 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (!finished) queue.finish(event.id, event.attempt, conversation.outcome)
     if (guided && conversation.outcome !== 'sent') line.releaseGuide(sessionId)
     let answer = conversation.answer
+    if (answer && !conversation.complete) answer += '\n\n（回答未完成）'
+    const messages = answer ? (answerMessages(answer).length ? answerMessages(answer) : textMessages(answer)) : []
+    // The Reply token already carried the slow notice: keep the answer for 「取回回答」, never Push.
+    if (slowNotice && await slowNotice) {
+      line.finishPending(envelope.eventId, messages.length ? messages : textMessages(noAnswerText), Date.now())
+      line.finishDelivery(envelope.eventId, 'deferred', Date.now())
+      return
+    }
     if (!answer) {
       if (conversation.outcome === 'sent') line.finishDelivery(envelope.eventId, 'no_answer', Date.now())
       return
     }
-    if (!conversation.complete) answer += '\n\n（回答未完成）'
     try {
       await drainPushQueue(this.outbound).catch((error) => console.warn('LINE push queue drain failed', String(error)))
-      const result = await sendLine(this.outbound, envelope.lineId, (answerMessages(answer).length ? answerMessages(answer) : textMessages(answer)), {
+      const result = await sendLine(this.outbound, envelope.lineId, messages, {
         eventId: envelope.eventId, receivedAt: envelope.receivedAt,
       })
       line.finishDelivery(envelope.eventId, outcomeOf(result), Date.now())
@@ -629,6 +640,48 @@ export class Inbox extends DurableObject<MuseBindings> {
     } catch (error) {
       line.finishDelivery(envelope.eventId, 'failed', Date.now())
       console.warn('LINE answer delivery failed', error instanceof LineApiError ? error.status : String(error))
+    }
+  }
+
+  /** Replies 「回答較長…」 with the event's token; true when the answer is now deferred (spec 8.1). */
+  private async sendSlowNotice(envelope: LineEnvelope): Promise<boolean> {
+    const line = this.line
+    const token = line.takeReplyToken(envelope.eventId)
+    if (!token) return false
+    line.startPending(envelope.eventId, envelope.lineId, Date.now())
+    try {
+      await lineApi(this.env).reply(token, [notice(slowNoticeText)])
+      return true
+    } catch (error) {
+      line.dropPending(envelope.eventId)
+      console.warn('LINE slow notice failed', error instanceof LineApiError ? error.status : String(error))
+      return false
+    }
+  }
+
+  /** Answers a 「取回回答」 tap with the oldest finished answer, by Reply (spec 8.1). */
+  async retrieveLineAnswer(retrieval: Retrieval) {
+    const line = this.line
+    if (retrieval.chatType === 'group' && !line.groupLabel(retrieval.chatId)) return
+    line.prune(Date.now())
+    const plan = planRetrieve(line.pendingFor(retrieval.chatId))
+    try {
+      if (plan.kind === 'answer') {
+        line.beginDelivery(retrieval.eventId, retrieval.chatId, retrieval.replyToken, retrieval.receivedAt)
+        const messages = plan.more ? withQuickReply(plan.messages, retrieveButton) : plan.messages
+        const result = await sendLine(this.outbound, retrieval.chatId, messages, {
+          eventId: retrieval.eventId, receivedAt: retrieval.receivedAt,
+        })
+        line.finishDelivery(retrieval.eventId, outcomeOf(result), Date.now())
+        if (result.route !== 'cap_reached') line.dropPending(plan.eventId)
+        return
+      }
+      // Groups stay quiet when nothing is pending: someone may just have typed the words.
+      if (plan.kind === 'nothing' && retrieval.chatType === 'group') return
+      const text = plan.kind === 'writing' ? stillWritingText : nothingPendingText
+      await lineApi(this.env).reply(retrieval.replyToken, [plan.kind === 'writing' ? notice(text) : { type: 'text', text }])
+    } catch (error) {
+      console.warn('LINE retrieve failed', error instanceof LineApiError ? error.status : String(error))
     }
   }
 

@@ -68,8 +68,9 @@ export async function line(
     event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
   )
   if (twoWay(env)) {
-    const { relayed, commands, groupCandidates } = routeEvents(env, parsed.data.events, Date.now())
+    const { relayed, commands, groupCandidates, retrievals } = routeEvents(env, parsed.data.events, Date.now())
     for (const command of commands) await inbox(env).runLineCommand(command)
+    for (const retrieval of retrievals) await inbox(env).retrieveLineAnswer(retrieval)
     const routed = [...relayed, ...(await relayGroups(env, groupCandidates, (ids) => inbox(env).lineGroupLabels(ids)))]
     await Promise.all(
       [...new Set(routed.flatMap((event) => (event.loadingFor ? [event.loadingFor] : [])))].map((chatId) =>
