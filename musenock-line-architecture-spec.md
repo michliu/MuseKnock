@@ -204,7 +204,7 @@ flowchart LR
 - MIME 不在 JPEG / PNG / GIF / WebP 內：同樣改送文字說明。
 - 圖片附帶的文字項目固定為「[LINE 1對1] 使用者傳了一張圖片」。
 
-### 7.1 群組實作方式（Phase 4）
+### 7.4 群組實作方式（Phase 4）
 
 - `@Muse` 判定以 LINE 事件的 `message.mention.mentionees[].isSelf === true` 為準，不比對顯示名稱；轉交前會把提及官方帳號的那段文字移除。`@All` 不算提及。
 - Worker 先在 webhook 端做提及判定，再向 Inbox Durable Object 查白名單；兩道閘門都通過才進佇列。投遞前會再查一次白名單，`/disallow-group` 後已排隊的訊息也不會送進 Muse。
@@ -270,9 +270,17 @@ Muse 回答中以下列格式標記豐富 UI：
 
 `type` 可為 `cards`、`location`、`quickReply`，欄位與第 10 節的工具參數相同（不含 `to`）。回覆層抽出區塊、轉成 Flex / Location / Quick Reply，其餘文字照第 8.3 節處理；區塊 JSON 解析失敗時，整段當純文字送出。轉換後的訊息同樣受 Reply / Push 判定約束。
 
+### 8.5 Phase 5 實作方式
+
+- `line-ui` 說明：不另送一則訊息，而是在某個 side chat **第一次投遞 LINE 訊息時**，把說明附在轉交文字前面一起送出，避免 Muse 對說明本身的回答混進 LINE 回覆。已送過說明的 side chat 記在 `line_guided_chats`（第 11 節第 6 張表）；送出失敗時移除紀錄，下次再附。
+- 回答中有效的 `line-ui` 區塊轉成 Flex / Location，排在文字之後；`quickReply` 掛在最後一則。超過 5 則時保留文字至少 1 則，多出的豐富訊息捨棄。
+- 尾標另成一則文字時，Quick Reply 移到這則尾標訊息上，因為 LINE 只顯示最後一則的 Quick Reply。
+- 卡片限制：1–10 張；每張按鈕最多 4 個、標籤 20 字內；`imageUrl` 必須是 https；`uri` 按鈕只接受 http(s)、`tel:`、`line://`；`message` 按鈕文字 300 字內。
+- 圖片：除第 7.3 節的超過 2 MiB 說明外，格式不支援時送「使用者傳了一張格式不支援的圖片，未轉交」，向 LINE 取圖失敗時送「使用者傳了一張圖片，但無法從 LINE 取得，未轉交」。
+
 ## 9. 指令
 
-指令在 Worker 端攔截，不送進 Muse，全部僅擁有者可用，一律走免費 Reply。攔截時機在群組白名單與 `@Muse` 檢查之前（第 7.1 節步驟 3），所以在未許可的群組中也能使用。
+指令在 Worker 端攔截，不送進 Muse，全部僅擁有者可用，一律走免費 Reply。攔截時機在群組白名單與 `@Muse` 檢查之前（第 7.1 節步驟 3；實作見第 7.4 節），所以在未許可的群組中也能使用。
 
 | 指令 | 行為 |
 |---|---|
@@ -353,7 +361,7 @@ Muse 回答中以下列格式標記豐富 UI：
 
 ## 11. 資料模型
 
-狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列五張表。不存對話全文、不存圖片本體。
+狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列六張表（第 6 張 `line_guided_chats` 於 Phase 5 加入）。不存對話全文、不存圖片本體。
 
 ```sql
 CREATE TABLE line_bindings (
@@ -392,6 +400,11 @@ CREATE TABLE line_push_queue (
   line_id    TEXT NOT NULL,
   messages   TEXT NOT NULL,        -- 已轉換好的 LINE message 物件 JSON
   queued_at  INTEGER NOT NULL
+);
+
+CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（第 8.5 節）
+  side_chat_id TEXT PRIMARY KEY,
+  guided_at    INTEGER NOT NULL
 );
 ```
 

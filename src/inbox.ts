@@ -7,7 +7,9 @@ import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
-import { LineApiError, LineNotConfigured, lineApi, type LineBindings } from './line/api.ts'
+import { LineApiError, LineNotConfigured, lineApi, type LineBindings, type LineMessage } from './line/api.ts'
+import { imageRelay, type ImageRelay } from './line/image.ts'
+import { answerMessages, lineUiGuide, cardsMessage, locationMessage, withQuickReply, type CardInput, type LocationInput } from './line/ui.ts'
 
 const answerTimeoutMs = 300_000
 import { parseEnvelope, type LineEnvelope } from './line/inbound.ts'
@@ -593,9 +595,13 @@ export class Inbox extends DurableObject<MuseBindings> {
         }
       }
     }
+    let relay: ImageRelay = { message: envelope.relay }
+    if (envelope.image) relay = await imageRelay(this.env, envelope.image.messageId)
+    const guided = line.claimGuide(sessionId, Date.now())
     let finished = false
     const conversation = await converse(vm, device.nodeId, sessionId, {
-      message: envelope.relay,
+      message: guided ? `${lineUiGuide}\n\n${relay.message}` : relay.message,
+      items: relay.items,
       answerTimeoutMs,
       onPosted: (outcome) => {
         finished = true
@@ -603,6 +609,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       },
     })
     if (!finished) queue.finish(event.id, event.attempt, conversation.outcome)
+    if (guided && conversation.outcome !== 'sent') line.releaseGuide(sessionId)
     let answer = conversation.answer
     if (!answer) {
       if (conversation.outcome === 'sent') line.finishDelivery(envelope.eventId, 'no_answer', Date.now())
@@ -611,7 +618,7 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (!conversation.complete) answer += '\n\n（回答未完成）'
     try {
       await drainPushQueue(this.outbound).catch((error) => console.warn('LINE push queue drain failed', String(error)))
-      const result = await sendLine(this.outbound, envelope.lineId, textMessages(answer), {
+      const result = await sendLine(this.outbound, envelope.lineId, (answerMessages(answer).length ? answerMessages(answer) : textMessages(answer)), {
         eventId: envelope.eventId, receivedAt: envelope.receivedAt,
       })
       line.finishDelivery(envelope.eventId, outcomeOf(result), Date.now())
@@ -689,10 +696,24 @@ export class Inbox extends DurableObject<MuseBindings> {
   }
 
   /** Proactive LINE notification (spec 10.1). Sending runs here so the Push counter cannot be bypassed. */
-  async sendLineMessage(input: { to?: string; text: string; quickReply?: QuickReplyInput }) {
-    const to = resolveTarget(this.env, this.line, input.to)
+  sendLineMessage(input: { to?: string; text: string; quickReply?: QuickReplyInput }) {
+    return this.pushProactive(input.to, textMessages(input.text, input.quickReply))
+  }
+
+  /** Flex cards or carousel (spec 10.2). */
+  sendLineCards(input: { to?: string; cards: CardInput[]; quickReply?: QuickReplyInput }) {
+    return this.pushProactive(input.to, withQuickReply([cardsMessage(input.cards)], input.quickReply))
+  }
+
+  /** Location (spec 10.3). */
+  sendLineLocation(input: { to?: string } & LocationInput) {
+    const { to, ...location } = input
+    return this.pushProactive(to, [locationMessage(location)])
+  }
+
+  private async pushProactive(toInput: string | undefined, messages: LineMessage[]) {
+    const to = resolveTarget(this.env, this.line, toInput)
     if (!to) return { error: 'rejected' } as const
-    const messages = textMessages(input.text, input.quickReply)
     try {
       await drainPushQueue(this.outbound).catch((error) => console.warn('LINE push queue drain failed', String(error)))
       const result = await sendLine(this.outbound, to, messages)

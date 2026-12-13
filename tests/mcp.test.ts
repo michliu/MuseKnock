@@ -35,6 +35,8 @@ test('MCP readers inspect delivery rules; only administrators can change them', 
     'list_line_targets',
     'list_side_chats',
     'list_sources',
+    'send_line_cards',
+    'send_line_location',
     'send_line_message',
     'send_test_notification',
   ])

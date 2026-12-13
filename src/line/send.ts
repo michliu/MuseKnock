@@ -112,7 +112,12 @@ export function applyTag(messages: LineMessage[], tag: string): LineMessage[] {
     last.text = `${last.text}\n\n${tag}`
     return tagged
   }
-  if (tagged.length < maxMessages) return [...tagged, { type: 'text', text: tag }]
+  if (tagged.length < maxMessages) {
+    // LINE shows a Quick Reply only on the last message, so it moves to the tag message.
+    const { quickReply, ...rest } = last
+    tagged[tagged.length - 1] = rest as LineMessage
+    return [...tagged, { type: 'text', text: tag, ...(quickReply ? { quickReply } : {}) }]
+  }
   for (let i = tagged.length - 1; i >= 0; i--) {
     if (tagged[i].type === 'text') {
       tagged[i].text = `${tagged[i].text}\n\n${tag}`

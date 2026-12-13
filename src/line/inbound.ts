@@ -25,6 +25,8 @@ export type LineEnvelope = {
   replyToken?: string
   receivedAt: number
   relay: string
+  /** 1:1 image: fetched from LINE only at delivery time (spec 7.3). */
+  image?: { messageId: string }
 }
 
 export const envelopePrefix = '{"v":1,'
@@ -119,7 +121,8 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
       continue
     }
     if (chat.chatType !== 'user' || chat.chatId !== owner) continue
-    if (!text) continue
+    const image = event.message.type === 'image'
+    if (!text && !image) continue
     const envelope: LineEnvelope = {
       v: 1,
       eventId: event.webhookEventId,
@@ -127,7 +130,8 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
       lineType: 'user',
       replyToken: event.replyToken,
       receivedAt,
-      relay: '[LINE 1對1]\n' + text,
+      relay: image ? '' : '[LINE 1對1]\n' + text,
+      ...(image ? { image: { messageId: event.message.id } } : {}),
     }
     routed.relayed.push({
       key: event.webhookEventId,

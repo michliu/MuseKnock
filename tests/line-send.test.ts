@@ -139,3 +139,43 @@ test('two-way mode queues only the owner\'s 1:1 text, shows loading and keeps th
   const loading = mock.requests.filter((r) => r.url === '/v2/bot/chat/loading/start')
   assert.deepEqual(loading.map((r) => r.body), [{ chatId: owner, loadingSeconds: 60 }])
 })
+
+test('send_line_cards and send_line_location push Flex and Location with the tag message', async (t) => {
+  const mock = lineMock(0)
+  const worker = await startConfiguredWorker(mock.outbound as any, secrets)
+  t.after(() => worker.close())
+  const url = new URL('/mcp', worker.url)
+  const admin = await connect(url, 'MCP_ADMIN_TOKEN-test')
+  const reader = await connect(url, 'MCP_TOKEN-test')
+  t.after(() => Promise.all([admin.close(), reader.close()]))
+
+  const cards = await admin.callTool({ name: 'send_line_cards', arguments: {
+    cards: [{ title: 'A', imageUrl: 'https://example.com/a.jpg', actions: [{ type: 'uri', label: '開', value: 'https://example.com' }] }],
+    quickReply: [{ label: '好', text: '好' }],
+  } })
+  assert.equal(cards.isError, undefined)
+  const location = await admin.callTool({ name: 'send_line_location', arguments: {
+    title: '台北 101', address: '信義路五段 7 號', latitude: 25.0339, longitude: 121.5645,
+  } })
+  assert.equal(location.isError, undefined)
+  const bad = await admin.callTool({ name: 'send_line_cards', arguments: { cards: [{ title: 'A', imageUrl: 'http://x', actions: [] }] } })
+  assert.equal(bad.isError, true)
+  const stranger = await admin.callTool({ name: 'send_line_location', arguments: {
+    to: 'U' + 'f'.repeat(32), title: 't', address: 'a', latitude: 0, longitude: 0,
+  } })
+  assert.equal(stranger.isError, true)
+
+  const pushes = mock.requests.filter((r) => r.url === '/v2/bot/message/push')
+  assert.equal(pushes.length, 2)
+  const [flex, tag] = pushes[0].body.messages
+  assert.equal(flex.type, 'flex')
+  assert.equal(flex.contents.hero.url, 'https://example.com/a.jpg')
+  assert.equal(flex.quickReply, undefined)
+  assert.equal(tag.text, '[Push 1/180]')
+  assert.equal(tag.quickReply.items[0].action.text, '好')
+  assert.deepEqual(pushes[1].body.messages, [
+    { type: 'location', title: '台北 101', address: '信義路五段 7 號', latitude: 25.0339, longitude: 121.5645 },
+    { type: 'text', text: '[Push 2/180]' },
+  ])
+  assert.equal((await reader.listTools()).tools.some((tool) => tool.name.startsWith('send_line_')), false)
+})

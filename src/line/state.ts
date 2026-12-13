@@ -47,6 +47,10 @@ export class LineState {
         used         INTEGER NOT NULL DEFAULT 0,
         last_push_at INTEGER
       );
+      CREATE TABLE IF NOT EXISTS line_guided_chats (
+        side_chat_id TEXT PRIMARY KEY,
+        guided_at    INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS line_push_queue (
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
         line_id   TEXT NOT NULL,
@@ -54,6 +58,19 @@ export class LineState {
         queued_at INTEGER NOT NULL
       );
     `)
+  }
+
+  /** True the first time a side chat is seen, then records it (spec 7.2 line-ui guide). */
+  claimGuide(sideChatId: string, now: number) {
+    return this.sql.exec<{ side_chat_id: string }>(
+      'INSERT INTO line_guided_chats (side_chat_id, guided_at) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING side_chat_id',
+      sideChatId, now,
+    ).toArray().length > 0
+  }
+
+  /** Forgets a guide that never reached Muse, so the next delivery carries it again. */
+  releaseGuide(sideChatId: string) {
+    this.sql.exec('DELETE FROM line_guided_chats WHERE side_chat_id = ?', sideChatId)
   }
 
   prune(now: number) {
