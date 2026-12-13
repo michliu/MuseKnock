@@ -26,6 +26,7 @@ const webhook = z.object({
           id: z.string(),
           type: z.string(),
           text: z.string().optional(),
+          quoteToken: z.string().optional(),
           title: z.string().max(1000).optional(),
           address: z.string().max(1000).optional(),
           latitude: z.number().optional(),
@@ -93,12 +94,16 @@ export async function line(
     retractedMessageIds: parsed.data.events.flatMap((event) =>
       event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
     ),
-    events: parsed.data.events.map(({ webhookEventId, replyToken: _replyToken, ...event }) => ({
-      key: webhookEventId,
-      messageId: event.type === 'message' ? event.message?.id : undefined,
-      type: event.type.toLowerCase(),
-      text: JSON.stringify(event),
-    })),
+    events: parsed.data.events.map(({ webhookEventId, replyToken: _replyToken, ...event }) => {
+      // Quote tokens are a reply capability, like replyToken: never forwarded upstream-style.
+      const { quoteToken: _quoteToken, ...message } = event.message ?? {}
+      return {
+        key: webhookEventId,
+        messageId: event.type === 'message' ? event.message?.id : undefined,
+        type: event.type.toLowerCase(),
+        text: JSON.stringify(event.message ? { ...event, message } : event),
+      }
+    }),
     response: new Response(null),
   }
 }

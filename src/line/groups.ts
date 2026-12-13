@@ -33,6 +33,7 @@ export async function relayGroups(
       replyToken: c.replyToken,
       receivedAt: c.receivedAt,
       relay: groupRelay(labels[c.eventId], speaker, c.text),
+      ...(c.quoteToken ? { quoteToken: c.quoteToken } : {}),
     }
     return { key: c.eventId, messageId: c.messageId, type: 'message', text: JSON.stringify(envelope) }
   }))
