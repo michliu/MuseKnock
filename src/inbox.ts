@@ -17,7 +17,7 @@ import { parseEnvelope, type LineEnvelope, type Retrieval } from './line/inbound
 import { converse } from './line/reply.ts'
 import { runCommand, type Command, type CommandOps } from './line/commands.ts'
 import { drainPushQueue, outcomeOf, replyWindow, resolveTarget, sendLine, textMessages, type Outbound, type QuickReplyInput } from './line/send.ts'
-import { LineState, pushMonthlyCap } from './line/state.ts'
+import { LineState, pushMonthlyCap, taipeiMonth } from './line/state.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -708,6 +708,28 @@ export class Inbox extends DurableObject<MuseBindings> {
       },
       allowGroup: (groupId, label) => line.allowGroup(groupId, label, this.env.LINE_OWNER_USER_ID ?? '', Date.now()),
       disallowGroup: (groupId) => line.disallowGroup(groupId),
+      status: async (chatId) => {
+        const now = Date.now()
+        line.prune(now)
+        let lineUsage: number | null = null
+        try {
+          lineUsage = await lineApi(this.env).quotaConsumption()
+        } catch (error) {
+          console.warn('LINE quota lookup failed', error instanceof LineApiError ? error.status : String(error))
+        }
+        const sessionId = ops.currentSessionId(chatId)
+        const pending = line.pendingFor(chatId)
+        return {
+          pushUsed: line.pushUsed(taipeiMonth(now)),
+          lineUsage,
+          cap: pushMonthlyCap,
+          sideChat: this.queue.listSideChats().chats.find((c) => c.sessionId === sessionId)?.name ?? null,
+          pendingReady: pending.filter((p) => p.messages !== null).length,
+          pendingWriting: pending.filter((p) => p.messages === null).length,
+          queuedPushes: line.queuedPushes().length,
+          breaker: this.queue.breakerStatus().state,
+        }
+      },
     }
     const messages = await runCommand(command, ops)
     if (!command.replyToken) return

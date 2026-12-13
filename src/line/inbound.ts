@@ -13,6 +13,10 @@ export type LineEvent = {
     id: string
     type: string
     text?: string
+    title?: string
+    address?: string
+    latitude?: number
+    longitude?: number
     mention?: { mentionees: { index: number; length: number; type: string; isSelf?: boolean }[] }
   }
 }
@@ -95,6 +99,22 @@ export function stripSelfMentions(message: NonNullable<LineEvent['message']>): s
   return out.replace(/[ \t]{2,}/g, ' ').trim()
 }
 
+/** 1:1 location message (spec 7.2); null when LINE sent no coordinates. */
+export function locationRelay(message: NonNullable<LineEvent['message']>): string | null {
+  const { latitude, longitude } = message
+  if (typeof latitude !== 'number' || typeof longitude !== 'number') return null
+  if (!(Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180)) return null
+  const clean = (value?: string) => value?.replace(/\s+/g, ' ').trim().slice(0, 100) || null
+  const title = clean(message.title)
+  const address = clean(message.address)
+  return [
+    '[LINE 1對1] 使用者分享了位置',
+    ...(title ? [`名稱：${title}`] : []),
+    ...(address ? [`地址：${address}`] : []),
+    `座標：${latitude}, ${longitude}`,
+  ].join('\n')
+}
+
 function chatOf(source: LineEvent['source']): { chatId: string; chatType: Command['chatType'] } | null {
   if (source?.type === 'user' && source.userId) return { chatId: source.userId, chatType: 'user' }
   if (source?.type === 'group' && source.groupId) return { chatId: source.groupId, chatType: 'group' }
@@ -146,7 +166,8 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
     }
     if (chat.chatType !== 'user' || chat.chatId !== owner) continue
     const image = event.message.type === 'image'
-    if (!text && !image) continue
+    const location = event.message.type === 'location' ? locationRelay(event.message) : null
+    if (!text && !image && !location) continue
     const envelope: LineEnvelope = {
       v: 1,
       eventId: event.webhookEventId,
@@ -154,7 +175,7 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
       lineType: 'user',
       replyToken: event.replyToken,
       receivedAt,
-      relay: image ? '' : '[LINE 1對1]\n' + text,
+      relay: image ? '' : location ?? '[LINE 1對1]\n' + text,
       ...(image ? { image: { messageId: event.message.id } } : {}),
     }
     routed.relayed.push({

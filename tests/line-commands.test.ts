@@ -10,6 +10,7 @@ test('parseCommand recognises the five commands and flags unknown ones', () => {
   assert.deepEqual(parseCommand('/chat'), { name: 'chat', arg: '' })
   assert.deepEqual(parseCommand('  /CHAT  2 '), { name: 'chat', arg: '2' })
   assert.deepEqual(parseCommand('/allow-group 家人'), { name: 'allow-group', arg: '家人' })
+  assert.deepEqual(parseCommand('/status'), { name: 'status', arg: '' })
   assert.deepEqual(parseCommand('/nope'), { name: 'unknown', arg: '' })
   assert.equal(parseCommand('hello /chat'), null)
   assert.equal(parseCommand('/'), null)
@@ -26,6 +27,13 @@ function fakeOps(overrides: Partial<CommandOps> = {}) {
     groupName: async () => '家人群組',
     allowGroup: (groupId, label) => { calls.push(`allow ${groupId} ${label}`); return 'ok' },
     disallowGroup: (groupId) => { calls.push(`disallow ${groupId}`); return true },
+    status: async (chatId) => {
+      calls.push(`status ${chatId}`)
+      return {
+        pushUsed: 12, lineUsage: 14, cap: 180, sideChat: 'MuseKnock',
+        pendingReady: 1, pendingWriting: 2, queuedPushes: 0, breaker: 'closed',
+      }
+    },
     ...overrides,
   }
   return { ops, calls }
@@ -48,6 +56,31 @@ test('/chat lists side chats with quick replies and switches by number, name or 
   assert.deepEqual(calls, [`bind ${owner} work`, `bind ${owner} work`, `register ${id}`, `bind ${owner} chat-new`])
   const [missing] = await runCommand(cmd('chat', '9'), ops)
   assert.match(missing.text as string, /找不到/)
+})
+
+test('/status reports push usage, side chat, pending answers, queue and breaker', async () => {
+  const { ops, calls } = fakeOps()
+  const [reply] = await runCommand(cmd('status'), ops)
+  const text = reply.text as string
+  assert.deepEqual(calls, [`status ${owner}`])
+  assert.match(text, /本月 Push：12\/180（LINE 回報 14）/)
+  assert.match(text, /side chat：MuseKnock/)
+  assert.match(text, /1 篇可取回、2 篇還在寫/)
+  assert.match(text, /排隊中的主動通知：0 則/)
+  assert.match(text, /斷路器：正常/)
+
+  const failed = fakeOps({
+    status: async () => ({
+      pushUsed: 0, lineUsage: null, cap: 180, sideChat: null,
+      pendingReady: 0, pendingWriting: 0, queuedPushes: 3, breaker: 'open',
+    }),
+  })
+  const [degraded] = await runCommand(cmd('status'), failed.ops)
+  const d = degraded.text as string
+  assert.match(d, /LINE 回報 查詢失敗/)
+  assert.match(d, /side chat：未設定/)
+  assert.match(d, /0 篇可取回\n/)
+  assert.match(d, /已跳開/)
 })
 
 test('/allow-group uses the group name, validates labels and rejects 1:1 use', async () => {
