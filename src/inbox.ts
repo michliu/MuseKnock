@@ -572,6 +572,11 @@ export class Inbox extends DurableObject<MuseBindings> {
     const queue = this.queue
     const line = this.line
     line.prune(Date.now())
+    // /disallow-group stops a group at once, including messages already queued.
+    if (envelope.lineType === 'group' && !line.groupLabel(envelope.lineId)) {
+      queue.finish(event.id, event.attempt, 'sent')
+      return
+    }
     line.beginDelivery(envelope.eventId, envelope.lineId, envelope.replyToken, envelope.receivedAt)
     // A /chat binding overrides the destination recorded when the event was accepted.
     let sessionId = event.sessionId
@@ -704,6 +709,16 @@ export class Inbox extends DurableObject<MuseBindings> {
       }
       throw error
     }
+  }
+
+  /** Allowlist labels for the given groups; groups not allowed are absent. */
+  lineGroupLabels(groupIds: string[]): Record<string, string> {
+    const labels: Record<string, string> = {}
+    for (const id of groupIds) {
+      const label = this.line.groupLabel(id)
+      if (label) labels[id] = label
+    }
+    return labels
   }
 
   listLineTargets() {

@@ -8,7 +8,12 @@ export type LineEvent = {
   replyToken?: string
   type: string
   source?: { type: string; userId?: string; groupId?: string; roomId?: string }
-  message?: { id: string; type: string; text?: string }
+  message?: {
+    id: string
+    type: string
+    text?: string
+    mention?: { mentionees: { index: number; length: number; type: string; isSelf?: boolean }[] }
+  }
 }
 
 /** Stored as the queued event's text; Muse never sees it, only `relay`. */
@@ -48,7 +53,30 @@ export function twoWay(env: LineBindings) {
   return !!env.LINE_OWNER_USER_ID
 }
 
-export type Routed = { relayed: RoutedEvent[]; commands: Command[] }
+/** A group message that mentions the bot; the allowlist check happens in groups.ts. */
+export type GroupCandidate = {
+  eventId: string
+  messageId: string
+  groupId: string
+  userId?: string
+  replyToken?: string
+  receivedAt: number
+  text: string
+}
+
+export type Routed = { relayed: RoutedEvent[]; commands: Command[]; groupCandidates: GroupCandidate[] }
+
+/** Removes the bot's own @mentions (isSelf) from the text; null when the bot is not mentioned. */
+export function stripSelfMentions(message: NonNullable<LineEvent['message']>): string | null {
+  const text = message.text ?? ''
+  const own = (message.mention?.mentionees ?? []).filter((m) => m.type === 'user' && m.isSelf === true)
+  if (own.length === 0) return null
+  let out = text
+  for (const m of [...own].sort((a, b) => b.index - a.index)) {
+    out = out.slice(0, m.index) + out.slice(m.index + m.length)
+  }
+  return out.replace(/[ \t]{2,}/g, ' ').trim()
+}
 
 function chatOf(source: LineEvent['source']): { chatId: string; chatType: Command['chatType'] } | null {
   if (source?.type === 'user' && source.userId) return { chatId: source.userId, chatType: 'user' }
@@ -59,7 +87,7 @@ function chatOf(source: LineEvent['source']): { chatId: string; chatType: Comman
 
 export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: number): Routed {
   const owner = env.LINE_OWNER_USER_ID
-  const routed: Routed = { relayed: [], commands: [] }
+  const routed: Routed = { relayed: [], commands: [], groupCandidates: [] }
   if (!owner) return routed
   for (const event of events) {
     if (event.type !== 'message' || !event.message) continue
@@ -74,7 +102,22 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
       if (source?.userId === owner) routed.commands.push({ ...command, ...chat, replyToken: event.replyToken })
       continue
     }
-    // Phase 2/3: 1:1 chats with the owner only. Groups arrive in Phase 4.
+    // Groups (spec 7): only text that @mentions the bot; images and rooms are ignored.
+    if (chat.chatType === 'group') {
+      if (event.message.type !== 'text') continue
+      const stripped = stripSelfMentions(event.message)
+      if (!stripped) continue
+      routed.groupCandidates.push({
+        eventId: event.webhookEventId,
+        messageId: event.message.id,
+        groupId: chat.chatId,
+        userId: source?.userId,
+        replyToken: event.replyToken,
+        receivedAt,
+        text: stripped,
+      })
+      continue
+    }
     if (chat.chatType !== 'user' || chat.chatId !== owner) continue
     if (!text) continue
     const envelope: LineEnvelope = {

@@ -4,6 +4,7 @@ import { parseJson, verifyHmac, type ProviderDelivery } from '../provider.ts'
 import { inbox, type WorkerEnv } from '../webhook.ts'
 import { lineApi } from '../line/api.ts'
 import { routeEvents, twoWay } from '../line/inbound.ts'
+import { relayGroups } from '../line/groups.ts'
 
 const webhook = z.object({
   events: z.array(
@@ -21,7 +22,23 @@ const webhook = z.object({
         })
         .optional(),
       message: z
-        .object({ id: z.string(), type: z.string(), text: z.string().optional() })
+        .object({
+          id: z.string(),
+          type: z.string(),
+          text: z.string().optional(),
+          mention: z
+            .object({
+              mentionees: z.array(
+                z.object({
+                  index: z.number().int().nonnegative(),
+                  length: z.number().int().nonnegative(),
+                  type: z.string(),
+                  isSelf: z.boolean().optional(),
+                }),
+              ),
+            })
+            .optional(),
+        })
         .optional(),
       postback: z.object({ data: z.string() }).optional(),
       unsend: z.object({ messageId: z.string().min(1).max(128) }).optional(),
@@ -51,8 +68,9 @@ export async function line(
     event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
   )
   if (twoWay(env)) {
-    const { relayed: routed, commands } = routeEvents(env, parsed.data.events, Date.now())
+    const { relayed, commands, groupCandidates } = routeEvents(env, parsed.data.events, Date.now())
     for (const command of commands) await inbox(env).runLineCommand(command)
+    const routed = [...relayed, ...(await relayGroups(env, groupCandidates, (ids) => inbox(env).lineGroupLabels(ids)))]
     await Promise.all(
       [...new Set(routed.flatMap((event) => (event.loadingFor ? [event.loadingFor] : [])))].map((chatId) =>
         // The loading animation is cosmetic: never let it fail the webhook.

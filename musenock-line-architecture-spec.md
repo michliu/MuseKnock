@@ -204,6 +204,15 @@ flowchart LR
 - MIME 不在 JPEG / PNG / GIF / WebP 內：同樣改送文字說明。
 - 圖片附帶的文字項目固定為「[LINE 1對1] 使用者傳了一張圖片」。
 
+### 7.1 群組實作方式（Phase 4）
+
+- `@Muse` 判定以 LINE 事件的 `message.mention.mentionees[].isSelf === true` 為準，不比對顯示名稱；轉交前會把提及官方帳號的那段文字移除。`@All` 不算提及。
+- Worker 先在 webhook 端做提及判定，再向 Inbox Durable Object 查白名單；兩道閘門都通過才進佇列。投遞前會再查一次白名單，`/disallow-group` 後已排隊的訊息也不會送進 Muse。
+- 轉交格式：`[LINE 群組「<標籤>」] <發言者顯示名>：<內容>`。Group Member Profile API 查不到（例如成員未同意提供個資）時，顯示名用「群組成員」，訊息照常轉交。
+- 群組不顯示 Loading Animation；圖片與其他非文字訊息直接忽略，不呼叫 Content API。
+- 群組預設送到上游選定的 active side chat；在群組內執行 `/chat` 可綁定該群組專屬的 side chat。
+- `room`（多人聊天室）不在範圍內，一律忽略。
+
 ## 8. 出站流程：Muse 到 LINE
 
 ### 8.1 回覆層：等待 Muse 回答
