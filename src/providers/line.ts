@@ -1,12 +1,16 @@
 import { HTTPException } from 'hono/http-exception'
 import { z } from 'zod'
 import { parseJson, verifyHmac, type ProviderDelivery } from '../provider.ts'
-import type { WorkerEnv } from '../webhook.ts'
+import { inbox, type WorkerEnv } from '../webhook.ts'
+import { lineApi } from '../line/api.ts'
+import { routeEvents, twoWay } from '../line/inbound.ts'
+import { relayGroups } from '../line/groups.ts'
 
 const webhook = z.object({
   events: z.array(
     z.object({
       webhookEventId: z.string().regex(/^[!-~]{1,128}$/),
+      replyToken: z.string().optional(),
       type: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),
       timestamp: z.number().optional(),
       source: z
@@ -18,7 +22,23 @@ const webhook = z.object({
         })
         .optional(),
       message: z
-        .object({ id: z.string(), type: z.string(), text: z.string().optional() })
+        .object({
+          id: z.string(),
+          type: z.string(),
+          text: z.string().optional(),
+          mention: z
+            .object({
+              mentionees: z.array(
+                z.object({
+                  index: z.number().int().nonnegative(),
+                  length: z.number().int().nonnegative(),
+                  type: z.string(),
+                  isSelf: z.boolean().optional(),
+                }),
+              ),
+            })
+            .optional(),
+        })
         .optional(),
       postback: z.object({ data: z.string() }).optional(),
       unsend: z.object({ messageId: z.string().min(1).max(128) }).optional(),
@@ -44,11 +64,31 @@ export async function line(
 
   const parsed = webhook.safeParse(parseJson(body))
   if (!parsed.success) throw new HTTPException(400, { message: 'Invalid LINE event batch' })
+  const retractedMessageIds = parsed.data.events.flatMap((event) =>
+    event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
+  )
+  if (twoWay(env)) {
+    const { relayed, commands, groupCandidates, retrievals } = routeEvents(env, parsed.data.events, Date.now())
+    for (const command of commands) await inbox(env).runLineCommand(command)
+    for (const retrieval of retrievals) await inbox(env).retrieveLineAnswer(retrieval)
+    const routed = [...relayed, ...(await relayGroups(env, groupCandidates, (ids) => inbox(env).lineGroupLabels(ids)))]
+    await Promise.all(
+      [...new Set(routed.flatMap((event) => (event.loadingFor ? [event.loadingFor] : [])))].map((chatId) =>
+        // The loading animation is cosmetic: never let it fail the webhook.
+        (async () => lineApi(env).loading(chatId, 60))().catch(() => {}),
+      ),
+    )
+    return {
+      retractedMessageIds,
+      events: routed.map(({ loadingFor: _loadingFor, ...event }) => event),
+      response: new Response(null),
+    }
+  }
   return {
     retractedMessageIds: parsed.data.events.flatMap((event) =>
       event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
     ),
-    events: parsed.data.events.map(({ webhookEventId, ...event }) => ({
+    events: parsed.data.events.map(({ webhookEventId, replyToken: _replyToken, ...event }) => ({
       key: webhookEventId,
       messageId: event.type === 'message' ? event.message?.id : undefined,
       type: event.type.toLowerCase(),

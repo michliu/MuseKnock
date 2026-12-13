@@ -138,7 +138,7 @@ export function browserSetupPage(view: BrowserSetupView, initial = false, lang: 
   const error = view.error ? `<p class="alert" role="alert">${issueText(view.error, t)}</p>` : ''
   let content = ''
   if (view.stage === 'contact') {
-    content = `<form method="post" action="${target}"><label for="contact">${t.contactLabel}<input id="contact" name="contact" autocomplete="username" required maxlength="256"></label><label for="region">${t.regionLabel}<input id="region" name="region" value="JP" maxlength="2" pattern="[A-Za-z]{2}" autocapitalize="characters"></label><button type="submit">${t.contactButton}</button></form>`
+    content = `<form method="post" action="${target}"><label for="contact">${t.contactLabel}<input id="contact" name="contact" autocomplete="username" required maxlength="256"></label><label for="region">${t.regionLabel}<input id="region" name="region" value="TW" maxlength="2" pattern="[A-Za-z]{2}" autocapitalize="characters"></label><button type="submit">${t.contactButton}</button></form>`
   } else if (view.stage === 'otp' || view.stage === 'password') {
     if (view.stage === 'otp') content += `<form method="post" action="${target}"><input type="hidden" name="action" value="otp"><label for="otp">${t.codeLabel}<input id="otp" name="code" inputmode="numeric" autocomplete="one-time-code" required maxlength="32"></label><button type="submit">${t.codeButton}</button></form>`
     if (view.passwordAvailable) content += `<form method="post" action="${target}"><input type="hidden" name="action" value="password"><label for="password">${t.passwordLabel}<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024"></label><button type="submit">${t.passwordButton}</button></form>`

@@ -4,6 +4,8 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import { sideChatId } from './muse-device.ts'
 import type { Inbox } from './inbox.ts'
+import { quickReplyInput } from './line/send.ts'
+import { cardsInput, locationInput } from './line/ui.ts'
 
 export type McpRole = 'read' | 'admin' | 'recovery'
 
@@ -19,6 +21,10 @@ type DeliveryControls = Pick<
   | 'createBrowserSetupLink'
   | 'createSettingsLink'
   | 'sendTestNotification'
+  | 'sendLineMessage'
+  | 'sendLineCards'
+  | 'sendLineLocation'
+  | 'listLineTargets'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -30,6 +36,20 @@ function result(data: object): CallToolResult {
 
 function failure(text: string): CallToolResult {
   return { isError: true, content: [{ type: 'text', text }] }
+}
+
+type Sent = { error?: string; status?: number; route?: string }
+
+/** Maps a proactive send's outcome to a tool result (spec 10). */
+function sentResult(sent: Sent): CallToolResult {
+  if (sent.error) {
+    if (sent.error === 'rejected') return failure('This recipient is not allowed.')
+    if (sent.error === 'not_configured') return failure('Configure LINE_CHANNEL_ACCESS_TOKEN first.')
+    return failure(`LINE rejected the message (HTTP ${sent.status ?? '?'}).`)
+  }
+  if (sent.route === 'queued_next_month')
+    return result({ ...sent, note: 'This month\'s Push limit is reached; the message is queued for next month.' })
+  return result(sent)
 }
 
 export async function handleMcp(
@@ -54,6 +74,16 @@ export async function handleMcp(
       annotations: readOnly,
     },
     async () => result(await inbox.getSetupStatus()),
+  )
+
+  server.registerTool(
+    'list_line_targets',
+    {
+      description:
+        'List who send_line_message can reach: "me" (the owner) and the labels of allowed LINE groups. Contains no LINE IDs.',
+      annotations: readOnly,
+    },
+    async () => result(await inbox.listLineTargets()),
   )
 
   server.registerTool(
@@ -218,6 +248,53 @@ export async function handleMcp(
           )
         return result(receipt)
       },
+    )
+
+    server.registerTool(
+      'send_line_message',
+      {
+        description:
+          'Send a proactive LINE text message to the owner or an allowed LINE group. Always sent as a billed Push message. Do not use this to answer a LINE message relayed into this chat; answer those in plain text and MuseKnock delivers the answer.',
+        inputSchema: {
+          to: z.string().min(1).max(64).optional()
+            .describe('Omit or use "me" for the owner; use a group label from list_line_targets for a group.'),
+          text: z.string().min(1).max(5000),
+          quickReply: quickReplyInput.optional(),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async (input) => sentResult(await inbox.sendLineMessage(input)),
+    )
+
+    server.registerTool(
+      'send_line_cards',
+      {
+        description:
+          'Send proactive LINE Flex cards (a carousel when more than one) to the owner or an allowed LINE group. Always a billed Push. To show cards in an answer to a relayed LINE message, use a line-ui block instead.',
+        inputSchema: {
+          to: z.string().min(1).max(64).optional()
+            .describe('Omit or use "me" for the owner; use a group label from list_line_targets for a group.'),
+          cards: cardsInput,
+          quickReply: quickReplyInput.optional(),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async (input) => sentResult(await inbox.sendLineCards(input)),
+    )
+
+    server.registerTool(
+      'send_line_location',
+      {
+        description:
+          'Send a proactive LINE location message to the owner or an allowed LINE group. Always a billed Push.',
+        inputSchema: {
+          to: z.string().min(1).max(64).optional()
+            .describe('Omit or use "me" for the owner; use a group label from list_line_targets for a group.'),
+          ...locationInput.shape,
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      },
+      async (input) => sentResult(await inbox.sendLineLocation(input)),
     )
 
   }

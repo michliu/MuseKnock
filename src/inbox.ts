@@ -7,12 +7,23 @@ import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
+import { LineApiError, LineNotConfigured, lineApi, type LineBindings, type LineMessage } from './line/api.ts'
+import { imageRelay, type ImageRelay } from './line/image.ts'
+import { noAnswerText, notice, planRetrieve, retrieveButton, slowAt, slowNoticeText, stillWritingText, nothingPendingText } from './line/pending.ts'
+import { answerMessages, lineUiGuide, cardsMessage, locationMessage, withQuickReply, type CardInput, type LocationInput } from './line/ui.ts'
+
+const answerTimeoutMs = 300_000
+import { parseEnvelope, type LineEnvelope, type Retrieval } from './line/inbound.ts'
+import { converse } from './line/reply.ts'
+import { runCommand, type Command, type CommandOps } from './line/commands.ts'
+import { drainPushQueue, outcomeOf, replyWindow, resolveTarget, sendLine, textMessages, type Outbound, type QuickReplyInput } from './line/send.ts'
+import { LineState, pushMonthlyCap } from './line/state.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
 
-export type MuseBindings = MuseDeviceBindings & {
+export type MuseBindings = MuseDeviceBindings & LineBindings & {
   CIRCUIT_BREAKER?: string
   CREDENTIAL_ENCRYPTION_KEY?: string
   DISCORD_CHANNEL_ID?: string
@@ -24,6 +35,7 @@ export type MuseBindings = MuseDeviceBindings & {
 
 export class Inbox extends DurableObject<MuseBindings> {
   private queue: DeliveryQueue
+  private lineState?: LineState
   private device: MuseDevice | null
   private pairing: string | null
   private readonly credentials: CredentialStore
@@ -533,7 +545,18 @@ export class Inbox extends DurableObject<MuseBindings> {
     }))
   }
 
+  private get line() {
+    this.lineState ??= new LineState(this.ctx.storage.sql)
+    return this.lineState
+  }
+
+  private get outbound(): Outbound {
+    return { env: this.env, state: this.line }
+  }
+
   private async deliver(device: MuseDevice, vm: Vm, event: Claim) {
+    const envelope = event.source === 'line' ? parseEnvelope(event.text) : null
+    if (envelope) return this.deliverLine(device, vm, event, envelope)
     const queue = this.queue
     const { attempt, sessionId, vmId: _vmId, ...notification } = event
     const message =
@@ -544,6 +567,154 @@ export class Inbox extends DurableObject<MuseBindings> {
       outcome = await sendSideChat(vm, device.nodeId, sessionId, message)
     } finally {
       queue.finish(event.id, attempt, outcome)
+    }
+  }
+
+  /** Two-way LINE delivery (spec 8.1): post, wait for Muse's answer, send it to LINE. */
+  private async deliverLine(device: MuseDevice, vm: Vm, event: Claim, envelope: LineEnvelope) {
+    const queue = this.queue
+    const line = this.line
+    line.prune(Date.now())
+    // /disallow-group stops a group at once, including messages already queued.
+    if (envelope.lineType === 'group' && !line.groupLabel(envelope.lineId)) {
+      queue.finish(event.id, event.attempt, 'sent')
+      return
+    }
+    line.beginDelivery(envelope.eventId, envelope.lineId, envelope.replyToken, envelope.receivedAt)
+    // A /chat binding overrides the destination recorded when the event was accepted.
+    let sessionId = event.sessionId
+    const bound = line.bindingFor(envelope.lineId)
+    if (bound && bound !== sessionId) {
+      const chat = this.queue.listSideChats().chats.find((c) => c.sessionId === bound)
+      const target = chat && this.queue.getSideChat(chat.name)
+      if (target) {
+        const leases = target.vmId === vm.vmId ? [vm] : await this.resolveLeases(device)
+        const leased = leases.find((lease) => lease.vmId === target.vmId)
+        if (leased) {
+          vm = leased
+          sessionId = target.sessionId
+        }
+      }
+    }
+    let relay: ImageRelay = { message: envelope.relay }
+    if (envelope.image) relay = await imageRelay(this.env, envelope.image.messageId)
+    const guided = line.claimGuide(sessionId, Date.now())
+    let finished = false
+    let slowNotice: Promise<boolean> | undefined
+    const conversation = await converse(vm, device.nodeId, sessionId, {
+      message: guided ? `${lineUiGuide}\n\n${relay.message}` : relay.message,
+      items: relay.items,
+      answerTimeoutMs,
+      slowAt: slowAt(envelope.receivedAt, replyWindow(this.env)),
+      onSlow: () => { slowNotice = this.sendSlowNotice(envelope) },
+      onPosted: (outcome) => {
+        finished = true
+        queue.finish(event.id, event.attempt, outcome)
+      },
+    })
+    if (!finished) queue.finish(event.id, event.attempt, conversation.outcome)
+    if (guided && conversation.outcome !== 'sent') line.releaseGuide(sessionId)
+    let answer = conversation.answer
+    if (answer && !conversation.complete) answer += '\n\n（回答未完成）'
+    const messages = answer ? (answerMessages(answer).length ? answerMessages(answer) : textMessages(answer)) : []
+    // The Reply token already carried the slow notice: keep the answer for 「取回回答」, never Push.
+    if (slowNotice && await slowNotice) {
+      line.finishPending(envelope.eventId, messages.length ? messages : textMessages(noAnswerText), Date.now())
+      line.finishDelivery(envelope.eventId, 'deferred', Date.now())
+      return
+    }
+    if (!answer) {
+      if (conversation.outcome === 'sent') line.finishDelivery(envelope.eventId, 'no_answer', Date.now())
+      return
+    }
+    try {
+      await drainPushQueue(this.outbound).catch((error) => console.warn('LINE push queue drain failed', String(error)))
+      const result = await sendLine(this.outbound, envelope.lineId, messages, {
+        eventId: envelope.eventId, receivedAt: envelope.receivedAt,
+      })
+      line.finishDelivery(envelope.eventId, outcomeOf(result), Date.now())
+      if (result.route === 'cap_reached') {
+        await sendSideChat(vm, device.nodeId, sessionId,
+          `[MuseKnock] 本月 Push 已滿（${result.pushUsed}/${pushMonthlyCap}），上一則回答未送達 LINE。此訊息僅為紀錄，不需回覆。`)
+      }
+    } catch (error) {
+      line.finishDelivery(envelope.eventId, 'failed', Date.now())
+      console.warn('LINE answer delivery failed', error instanceof LineApiError ? error.status : String(error))
+    }
+  }
+
+  /** Replies 「回答較長…」 with the event's token; true when the answer is now deferred (spec 8.1). */
+  private async sendSlowNotice(envelope: LineEnvelope): Promise<boolean> {
+    const line = this.line
+    const token = line.takeReplyToken(envelope.eventId)
+    if (!token) return false
+    line.startPending(envelope.eventId, envelope.lineId, Date.now())
+    try {
+      await lineApi(this.env).reply(token, [notice(slowNoticeText)])
+      return true
+    } catch (error) {
+      line.dropPending(envelope.eventId)
+      console.warn('LINE slow notice failed', error instanceof LineApiError ? error.status : String(error))
+      return false
+    }
+  }
+
+  /** Answers a 「取回回答」 tap with the oldest finished answer, by Reply (spec 8.1). */
+  async retrieveLineAnswer(retrieval: Retrieval) {
+    const line = this.line
+    if (retrieval.chatType === 'group' && !line.groupLabel(retrieval.chatId)) return
+    line.prune(Date.now())
+    const plan = planRetrieve(line.pendingFor(retrieval.chatId))
+    try {
+      if (plan.kind === 'answer') {
+        line.beginDelivery(retrieval.eventId, retrieval.chatId, retrieval.replyToken, retrieval.receivedAt)
+        const messages = plan.more ? withQuickReply(plan.messages, retrieveButton) : plan.messages
+        const result = await sendLine(this.outbound, retrieval.chatId, messages, {
+          eventId: retrieval.eventId, receivedAt: retrieval.receivedAt,
+        })
+        line.finishDelivery(retrieval.eventId, outcomeOf(result), Date.now())
+        if (result.route !== 'cap_reached') line.dropPending(plan.eventId)
+        return
+      }
+      // Groups stay quiet when nothing is pending: someone may just have typed the words.
+      if (plan.kind === 'nothing' && retrieval.chatType === 'group') return
+      const text = plan.kind === 'writing' ? stillWritingText : nothingPendingText
+      await lineApi(this.env).reply(retrieval.replyToken, [plan.kind === 'writing' ? notice(text) : { type: 'text', text }])
+    } catch (error) {
+      console.warn('LINE retrieve failed', error instanceof LineApiError ? error.status : String(error))
+    }
+  }
+
+  /** Runs an owner's slash command and answers it with a free Reply (spec 9). */
+  async runLineCommand(command: Command) {
+    const line = this.line
+    const ops: CommandOps = {
+      listChats: () => this.queue.listSideChats().chats,
+      currentSessionId: (chatId) => line.bindingFor(chatId) ?? this.queue.getActiveSideChat()?.sessionId ?? null,
+      bind: (chatId, chatType, chat) => line.setBinding(chatId, chatType, chat.sessionId, chat.name),
+      register: async (sessionId) => {
+        const existing = this.queue.listSideChats().chats.find((c) => c.sessionId === sessionId)
+        if (existing) return existing
+        const name = 'chat-' + sessionId.slice(0, 8).toLowerCase()
+        const result = await this.registerSideChat(name, sessionId)
+        return 'error' in result ? { error: result.error } : { name, sessionId }
+      },
+      groupName: async (groupId) => {
+        try {
+          return (await lineApi(this.env).groupSummary(groupId)).groupName ?? null
+        } catch {
+          return null
+        }
+      },
+      allowGroup: (groupId, label) => line.allowGroup(groupId, label, this.env.LINE_OWNER_USER_ID ?? '', Date.now()),
+      disallowGroup: (groupId) => line.disallowGroup(groupId),
+    }
+    const messages = await runCommand(command, ops)
+    if (!command.replyToken) return
+    try {
+      await lineApi(this.env).reply(command.replyToken, messages)
+    } catch (error) {
+      console.warn('LINE command reply failed', error instanceof LineApiError ? error.status : String(error))
     }
   }
 
@@ -575,6 +746,62 @@ export class Inbox extends DurableObject<MuseBindings> {
       type: 'test',
       text: 'MuseKnock test notification.',
     })
+  }
+
+  /** Proactive LINE notification (spec 10.1). Sending runs here so the Push counter cannot be bypassed. */
+  sendLineMessage(input: { to?: string; text: string; quickReply?: QuickReplyInput }) {
+    return this.pushProactive(input.to, textMessages(input.text, input.quickReply))
+  }
+
+  /** Flex cards or carousel (spec 10.2). */
+  sendLineCards(input: { to?: string; cards: CardInput[]; quickReply?: QuickReplyInput }) {
+    return this.pushProactive(input.to, withQuickReply([cardsMessage(input.cards)], input.quickReply))
+  }
+
+  /** Location (spec 10.3). */
+  sendLineLocation(input: { to?: string } & LocationInput) {
+    const { to, ...location } = input
+    return this.pushProactive(to, [locationMessage(location)])
+  }
+
+  private async pushProactive(toInput: string | undefined, messages: LineMessage[]) {
+    const to = resolveTarget(this.env, this.line, toInput)
+    if (!to) return { error: 'rejected' } as const
+    try {
+      await drainPushQueue(this.outbound).catch((error) => console.warn('LINE push queue drain failed', String(error)))
+      const result = await sendLine(this.outbound, to, messages)
+      if (result.route === 'cap_reached') {
+        this.line.queuePush(to, messages, Date.now())
+        return { route: 'queued_next_month', pushUsed: result.pushUsed, pushCap: pushMonthlyCap } as const
+      }
+      return result
+    } catch (error) {
+      if (error instanceof LineNotConfigured) return { error: 'not_configured' } as const
+      if (error instanceof LineApiError) {
+        console.warn('LINE push failed', error.status, error.body.slice(0, 300))
+        return { error: 'line_rejected', status: error.status } as const
+      }
+      throw error
+    }
+  }
+
+  /** Allowlist labels for the given groups; groups not allowed are absent. */
+  lineGroupLabels(groupIds: string[]): Record<string, string> {
+    const labels: Record<string, string> = {}
+    for (const id of groupIds) {
+      const label = this.line.groupLabel(id)
+      if (label) labels[id] = label
+    }
+    return labels
+  }
+
+  listLineTargets() {
+    return {
+      targets: [
+        ...(this.env.LINE_OWNER_USER_ID ? [{ to: 'me', type: 'user' }] : []),
+        ...this.line.allowedGroupLabels().map(({ label }) => ({ to: label, type: 'group' })),
+      ],
+    }
   }
 
   listSideChats() {

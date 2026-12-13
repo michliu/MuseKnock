@@ -60,7 +60,7 @@ function readPackets(socket: WebSocket, signal: AbortSignal) {
   }
 }
 
-async function openChannel(socket: WebSocket, signal: AbortSignal) {
+export async function openChannel(socket: WebSocket, signal: AbortSignal) {
   socket.binaryType = 'arraybuffer'
   const receive = readPackets(socket, signal)
   function send(data: Uint8Array<ArrayBuffer>) {
@@ -221,7 +221,7 @@ export async function sendOverLink(
   }
 }
 
-async function withLink<T>(
+export async function withLink<T>(
   vm: Vm,
   timeout: number,
   run: (socket: WebSocket, signal: AbortSignal) => Promise<T>,
