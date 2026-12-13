@@ -491,25 +491,27 @@ CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（�
 
 ### 15.2 驗收清單
 
-- [ ] 1 對 1 文字來回正常，回答自動送回 LINE，尾標為 `[Reply]`
-- [ ] 1 對 1 圖片 2 MiB 內能轉給 Muse 並得到回答
-- [ ] 1 對 1 圖片超過 2 MiB 時改傳文字說明，不轉圖
-- [ ] 人為延遲至 55 秒，回覆改走 Push，尾標為 `[Push N/180]` 且 `N` 正確遞增
-- [ ] 對群組 Push 時，`N` 依群組人數遞增，且下一次 Push 前與 LINE 回報的用量一致
-- [ ] 長文超過 5,000 字自動切成多則；超過 5 則時最後一則註明未送完
-- [ ] Push 累計達 180 後停止 Push、Reply 照常、side chat 留有「本月 Push 已滿」紀錄；主動通知進入佇列並於下月補送
-- [ ] Muse 回答逾 300 秒未完成時，依第 8.1 節處理且不重送
-- [ ] 未許可群組 `@Muse` 不回覆
-- [ ] 已許可群組未 `@Muse` 不回覆；有 `@Muse` 才回，且轉交文字附發言者顯示名
-- [ ] 群組圖片一律忽略，不觸發任何回覆
-- [ ] `/chat` 列出 side chat，Quick Reply 切換後下一則訊息進新 side chat
-- [ ] 在未許可群組中 `/allow-group` 可執行，之後該群組才開始回覆；`/disallow-group` 後立即停止
-- [ ] 非擁有者傳訊與下指令一律無回應
-- [ ] `send_line_message` 主動通知能送達擁有者與已許可群組；`to` 為其他對象時被拒絕
-- [ ] `send_line_message` 省略 `to` 時送給擁有者；`to` 填群組標籤時送到該群組
-- [ ] `list_line_targets` 列出 `me` 與已許可群組的標籤，不含任何 LINE ID
-- [ ] `send_line_cards` 卡片正確顯示標題、說明、按鈕與圖片
-- [ ] `send_line_location` Location 卡片位置正確
-- [ ] 回答含 `line-ui` 區塊時轉成卡片，且 50 秒內走 Reply
-- [ ] 驗簽失敗的 webhook 回 401 且不進佇列；重複 `webhookEventId` 不重複投遞
-- [ ] read 角色呼叫 `send_line_*` 被拒絕
+2026-12-13 驗收結果：`[x]` 為已通過，括號註明驗證方式；`[ ]` 為尚未在實機驗證。
+
+- [x] 1 對 1 文字來回正常，回答自動送回 LINE，尾標為 `[Reply]`（實機）
+- [x] 1 對 1 圖片 2 MiB 內能轉給 Muse 並得到回答（實機）
+- [x] 1 對 1 圖片超過 2 MiB 時改傳文字說明，不轉圖（實機）
+- [x] 人為延遲至 55 秒，回覆改走 Push，尾標為 `[Push N/180]` 且 `N` 正確遞增（實機；以 `LINE_REPLY_WINDOW_MS=1000` 模擬逾時）
+- [ ] 對群組 Push 時，`N` 依群組人數遞增，且下一次 Push 前與 LINE 回報的用量一致（僅整合測試；實機未驗證人數計法）
+- [ ] 長文超過 5,000 字自動切成多則；超過 5 則時最後一則註明未送完（僅單元測試）
+- [ ] Push 累計達 180 後停止 Push、Reply 照常、side chat 留有「本月 Push 已滿」紀錄；主動通知進入佇列並於下月補送（僅整合測試）
+- [ ] Muse 回答逾 300 秒未完成時，依第 8.1 節處理且不重送（程式已處理，未實測）
+- [x] 未許可群組 `@Muse` 不回覆（實機）
+- [x] 已許可群組未 `@Muse` 不回覆；有 `@Muse` 才回，且轉交文字附發言者顯示名（實機）
+- [x] 群組圖片一律忽略，不觸發任何回覆（實機）
+- [x] `/chat` 列出 side chat，Quick Reply 切換後下一則訊息進新 side chat（實機）
+- [x] 在未許可群組中 `/allow-group` 可執行，之後該群組才開始回覆；`/disallow-group` 後立即停止（實機）
+- [x] 非擁有者傳訊與下指令一律無回應（實機（群組）；1 對 1 非擁有者僅整合測試）
+- [x] `send_line_message` 主動通知能送達擁有者與已許可群組；`to` 為其他對象時被拒絕（實機（擁有者）；群組與拒絕為整合測試）
+- [x] `send_line_message` 省略 `to` 時送給擁有者；`to` 填群組標籤時送到該群組（實機（省略）；群組標籤為整合測試）
+- [x] `list_line_targets` 列出 `me` 與已許可群組的標籤，不含任何 LINE ID（整合測試）
+- [x] `send_line_cards` 卡片正確顯示標題、說明、按鈕與圖片（實機）
+- [x] `send_line_location` Location 卡片位置正確（實機）
+- [x] 回答含 `line-ui` 區塊時轉成卡片，且 50 秒內走 Reply（實機）
+- [x] 驗簽失敗的 webhook 回 401 且不進佇列；重複 `webhookEventId` 不重複投遞（401 實機（curl）；去重為上游測試）
+- [x] read 角色呼叫 `send_line_*` 被拒絕（整合測試）
