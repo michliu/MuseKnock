@@ -97,6 +97,7 @@ export class LineState {
       CREATE TABLE IF NOT EXISTS line_files (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
         group_id     TEXT NOT NULL,
+        group_label  TEXT,
         message_id   TEXT NOT NULL UNIQUE,
         user_id      TEXT NOT NULL,
         uploader     TEXT NOT NULL,
@@ -115,6 +116,19 @@ export class LineState {
         expires_at INTEGER NOT NULL
       );
     `)
+    this.migrate()
+  }
+
+  /** Adds columns introduced after a table was first created. */
+  private migrate() {
+    const columns = this.sql.exec<{ name: string }>('PRAGMA table_info(line_files)').toArray().map((c) => c.name)
+    if (!columns.includes('group_label')) {
+      this.sql.exec('ALTER TABLE line_files ADD COLUMN group_label TEXT')
+      this.sql.exec(
+        `UPDATE line_files SET group_label = (SELECT label FROM line_allowed_groups g WHERE g.group_id = line_files.group_id)
+         WHERE group_label IS NULL`,
+      )
+    }
   }
 
   /** True the first time a side chat is seen, then records it (spec 7.2 line-ui guide). */
@@ -291,13 +305,13 @@ export class LineState {
 
   /** Records a group file; null when this message was already recorded (redelivery). */
   addFile(file: {
-    groupId: string; messageId: string; userId: string; uploader: string; fileName: string; fileSize: number
+    groupId: string; groupLabel: string; messageId: string; userId: string; uploader: string; fileName: string; fileSize: number
     receivedAt: number; status: FileStatus; reason: string | null; key: string | null
   }): number | null {
     const row = this.sql.exec<{ id: number }>(
-      `INSERT INTO line_files (group_id, message_id, user_id, uploader, file_name, file_size, received_at, status, reason, r2_key)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (message_id) DO NOTHING RETURNING id`,
-      file.groupId, file.messageId, file.userId, file.uploader, file.fileName, file.fileSize,
+      `INSERT INTO line_files (group_id, group_label, message_id, user_id, uploader, file_name, file_size, received_at, status, reason, r2_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (message_id) DO NOTHING RETURNING id`,
+      file.groupId, file.groupLabel, file.messageId, file.userId, file.uploader, file.fileName, file.fileSize,
       file.receivedAt, file.status, file.reason, file.key,
     ).toArray()[0]
     return row?.id ?? null
@@ -310,8 +324,12 @@ export class LineState {
   }
 
   fileForSave(id: number) {
-    return this.sql.exec<{ message_id: string; r2_key: string; file_size: number; attempts: number; status: string }>(
-      'SELECT message_id, r2_key, file_size, attempts, status FROM line_files WHERE id = ?', id,
+    return this.sql.exec<{
+      message_id: string; r2_key: string; file_size: number; attempts: number; status: string
+      group_label: string | null; uploader: string; file_name: string; received_at: number
+    }>(
+      `SELECT message_id, r2_key, file_size, attempts, status, group_label, uploader, file_name, received_at
+       FROM line_files WHERE id = ?`, id,
     ).toArray()[0] ?? null
   }
 
@@ -342,7 +360,7 @@ export class LineState {
       id: number; group_id: string; label: string | null; uploader: string; file_name: string
       file_size: number; received_at: number; status: FileStatus; reason: string | null
     }>(
-      `SELECT f.id, f.group_id, g.label, f.uploader, f.file_name, f.file_size, f.received_at, f.status, f.reason
+      `SELECT f.id, f.group_id, COALESCE(g.label, f.group_label) AS label, f.uploader, f.file_name, f.file_size, f.received_at, f.status, f.reason
        FROM line_files f LEFT JOIN line_allowed_groups g ON g.group_id = f.group_id
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
        ORDER BY f.id DESC LIMIT ?`,

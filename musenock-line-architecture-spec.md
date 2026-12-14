@@ -250,8 +250,8 @@ flowchart LR
 - **範圍**：只保存已許可群組中 `message.type = file` 的檔案；未許可群組與 1 對 1 的檔案不處理。檔案訊息不觸發 Muse，也不受頻率限制。
 - **類型**：副檔名為 `pdf`、`ppt`、`pptx`、`xls`、`xlsx`、`doc`、`docx`、`csv` 才保存（不分大小寫）；其他類型只記錄檔名、上傳者與時間，狀態為「未保存」。超過 100 MB 也只記錄。
 - **時機**：LINE 不保證檔案內容保留多久，收到事件後立刻由 Inbox Durable Object 經 Content API 下載並串流寫入 R2，不等使用者要求。下載失敗時狀態留在「保存中」，之後每次收到群組檔案或執行 `/files` 時重試，最多 5 次，仍失敗即標為「保存失敗」。
-- **存放**：R2 bucket `museknock-line-files`（binding `LINE_FILES`），物件鍵 `groups/{groupId}/{YYYY-MM}/{messageId}-{安全化檔名}`，`Content-Type` 取 LINE 回應的值。永久保存，只有 `/delfile` 會刪除。未設定 `LINE_FILES` 時檔案一律只記錄。
-- **紀錄**：`line_files` 記錄群組、LINE 訊息 ID、上傳者 userId 與當時的顯示名、檔名、大小、收到時間（Asia/Taipei 顯示）、狀態與 R2 鍵。上傳者顯示名在收到時查一次並保存，查不到用「群組成員」。
+- **存放**：R2 bucket `museknock-line-files`（binding `LINE_FILES`），物件鍵 `groups/{groupId}/{YYYY-MM}/{messageId}-{安全化檔名}`，`Content-Type` 取 LINE 回應的值。永久保存，只有 `/delfile` 會刪除。物件另帶 custom metadata：`group`、`uploader`、`fileName`（皆為 URI 編碼的 UTF-8）與 `uploadedAt`（ISO 8601），不靠資料庫也能辨認來源。未設定 `LINE_FILES` 時檔案一律只記錄。
+- **紀錄**：`line_files` 記錄群組 ID 與收到當時的群組標籤（之後群組被取消許可或移出仍可辨認；群組改名後顯示新標籤）、LINE 訊息 ID、上傳者 userId 與當時的顯示名、檔名、大小、收到時間（Asia/Taipei 顯示）、狀態與 R2 鍵。上傳者顯示名在收到時查一次並保存，查不到用「群組成員」。
 - **前文**：群組前文（第 7.4 節）加一行 `{上傳者}：[檔案] {檔名}`，讓 Muse 知道群組剛傳了什麼。
 - **side chat 通知**：每個檔案事件都在該群組綁定的 side chat 留一筆紀錄，例如 `[MuseKnock] LINE 群組「家人」：小明 於 12/14 10:23 上傳「報告.pptx」（2.3 MB），已保存。輸入 /files 取得下載連結。此訊息僅為紀錄，不需回覆。` 通知經同一個投遞佇列送出（信封標記為紀錄），只送出、不等待 Muse 回答，避免干擾正在等待中的回答。
 - **下載**：`/files` 與 `list_line_files` 為每個已保存的檔案產生隨機 token（只存 SHA-256），10 分鐘內有效；`GET /v1/files/{token}` 由 Worker 直接從 R2 串流，以原檔名下載。
@@ -353,7 +353,7 @@ Muse 回答中以下列格式標記豐富 UI：
 | `/chat <編號／標籤／URL>` | 切換「目前所在聊天」綁定的 side chat；給 URL 時先以上游驗證流程確認 side chat 存在再註冊 |
 | `/allow-group [標籤]` | 許可目前所在群組，寫入 `line_allowed_groups`；未給標籤時用群組名稱。標籤與其他群組重複時拒絕並請擁有者換名。在 1 對 1 中使用則回覆「請在群組中使用」 |
 | `/disallow-group` | 移除目前所在群組的白名單紀錄，立即生效 |
-| `/files [關鍵字]` | 列出保存的群組檔案（第 7.5 節）：在群組中只列該群組，在 1 對 1 列所有群組；最多 10 筆，新到舊；附 10 分鐘有效的下載連結 |
+| `/files [關鍵字]` | 列出保存的群組檔案（第 7.5 節）：在群組中只列該群組，在 1 對 1 列所有群組；每筆顯示群組、上傳者、時間；最多 10 筆，新到舊；附 10 分鐘有效的下載連結 |
 | `/delfile <編號>` | 刪除一個保存的檔案（R2 物件與紀錄），編號見 `/files` 的 `#` |
 | `/status` | 回覆狀態：本月 Push 用量（自有計數與 LINE 回報值）、目前聊天綁定的 side chat、此聊天待取回的回答數、排隊中的主動通知數、斷路器狀態。查 LINE 用量失敗時該欄顯示「查詢失敗」，其餘照常 |
 | `/help` | 回覆指令一覽 |
@@ -522,6 +522,7 @@ CREATE TABLE line_group_context (   -- 已許可群組的前文（第 7.4 節）
 CREATE TABLE line_files (           -- 群組檔案紀錄（第 7.5 節），永久保存，/delfile 刪除
   id            INTEGER PRIMARY KEY AUTOINCREMENT,  -- /files 顯示的編號
   group_id      TEXT NOT NULL,
+  group_label   TEXT,               -- 收到當時的群組標籤；顯示時優先用目前標籤
   message_id    TEXT NOT NULL UNIQUE,
   user_id       TEXT NOT NULL,
   uploader      TEXT NOT NULL,      -- 收到當時的顯示名
@@ -679,3 +680,4 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 - [x] 其他類型（例如 zip）只記錄為「未保存」；未許可群組的檔案不記錄（實機回報通過；未許可群組為整合測試）
 - [x] `/delfile <編號>` 刪除後 `/files` 不再列出，舊連結回 404；連結 10 分鐘後失效（實機回報通過；10 分鐘失效為單元測試）
 - [x] `list_line_files` 依群組標籤與關鍵字列出檔案並附下載連結（實機回報通過；關鍵字與群組篩選為整合測試）
+- [ ] 每筆檔案紀錄都顯示來源群組；群組被取消許可或移出後，`/files` 仍顯示原群組名稱

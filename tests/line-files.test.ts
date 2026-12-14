@@ -67,14 +67,19 @@ test('file records: dedupe by message, filter by group and name (LIKE-safe), lin
   const state = new LineState(memorySql())
   state.allowGroup(group, '家人', owner, 0)
   const add = (groupId: string, messageId: string, fileName: string) => state.addFile({
-    groupId, messageId, userId: friend, uploader: '小明', fileName, fileSize: 1, receivedAt: 1, status: 'pending', reason: null, key: 'k' + messageId,
+    groupId, groupLabel: groupId === group ? '家人' : '舊群組', messageId, userId: friend, uploader: '小明', fileName, fileSize: 1, receivedAt: 1, status: 'pending', reason: null, key: 'k' + messageId,
   })
   const a = add(group, 'm1', '100%_report.pdf')!
   assert.equal(add(group, 'm1', 'again.pdf'), null)
   add(group, 'm2', '1000_report.pdf')
   add(other, 'm3', 'other.pdf')
   assert.deepEqual(state.listFiles({ limit: 10 }).map((e) => [e.fileName, e.label]),
-    [['other.pdf', null], ['1000_report.pdf', '家人'], ['100%_report.pdf', '家人']])
+    [['other.pdf', '舊群組'], ['1000_report.pdf', '家人'], ['100%_report.pdf', '家人']])
+  // The label kept at upload time remains after the group is disallowed; a renamed group shows its current label.
+  state.disallowGroup(group)
+  assert.equal(state.listFiles({ groupId: group, limit: 1 })[0].label, '家人')
+  state.allowGroup(group, '家族', owner, 0)
+  assert.equal(state.listFiles({ groupId: group, limit: 1 })[0].label, '家族')
   assert.deepEqual(state.listFiles({ groupId: group, query: '100%_', limit: 10 }).map((e) => e.fileName), ['100%_report.pdf'])
   assert.deepEqual(state.pendingFileIds().length, 3)
 
@@ -86,6 +91,20 @@ test('file records: dedupe by message, filter by group and name (LIKE-safe), lin
   assert.deepEqual(state.deleteFile(a), { key: 'km1' })
   assert.equal(state.fileByLink('h2', 1), null)
   assert.equal(state.deleteFile(a), undefined)
+})
+
+test('an existing line_files table gains group_label, filled from the allowlist', () => {
+  const sql = memorySql()
+  sql.exec(`CREATE TABLE line_allowed_groups (group_id TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    allowed_by TEXT NOT NULL, allowed_at INTEGER NOT NULL);
+    CREATE TABLE line_files (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, message_id TEXT NOT NULL UNIQUE,
+    user_id TEXT NOT NULL, uploader TEXT NOT NULL, file_name TEXT NOT NULL, file_size INTEGER NOT NULL, content_type TEXT,
+    received_at INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL DEFAULT 0, r2_key TEXT)`)
+  sql.exec("INSERT INTO line_allowed_groups VALUES (?, '測試', ?, 0)", group, owner)
+  sql.exec("INSERT INTO line_files (group_id, message_id, user_id, uploader, file_name, file_size, received_at, status) VALUES (?, 'm', ?, '小明', 'a.docx', 1, 0, 'saved')", group, friend)
+  const state = new LineState(sql)
+  state.disallowGroup(group)
+  assert.equal(state.listFiles({ limit: 1 })[0].label, '測試')
 })
 
 test('group files: allowed groups only, documents saved to R2, noted, listed with links, deletable', async (t) => {

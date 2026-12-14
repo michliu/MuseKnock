@@ -81,7 +81,7 @@ export function filesListText(entries: FileEntry[], links: Map<number, string>, 
   if (!entries.length) return `${head}：沒有紀錄。`
   const blocks = entries.map((e) => [
     `#${e.id} ${e.fileName}（${formatSize(e.fileSize)}）`,
-    `${scope ? '' : `${e.label ?? '已移除的群組'}｜`}${e.uploader}｜${formatTime(e.receivedAt)}`,
+    `${e.label ?? '未知群組'}｜${e.uploader}｜${formatTime(e.receivedAt)}`,
     links.get(e.id) ?? statusLabel(e),
   ].join('\n'))
   return [`${head}（新到舊，最多 ${filesListLimit} 筆；連結 10 分鐘內有效）：`, ...blocks, '刪除：/delfile <編號>'].join('\n\n')
