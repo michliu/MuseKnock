@@ -889,7 +889,7 @@ export class Inbox extends DurableObject<MuseBindings> {
     }
     const verdict = classifyFile(file.fileName, file.fileSize, !!this.env.LINE_FILES)
     const id = line.addFile({
-      groupId: file.groupId, messageId: file.messageId, userId: file.userId, uploader,
+      groupId: file.groupId, groupLabel: label, messageId: file.messageId, userId: file.userId, uploader,
       fileName: file.fileName, fileSize: file.fileSize, receivedAt: file.receivedAt,
       status: verdict.save ? 'pending' : 'skipped', reason: verdict.save ? null : verdict.reason,
       key: verdict.save ? fileKey(file.groupId, file.messageId, file.fileName, file.receivedAt) : null,
@@ -929,7 +929,16 @@ export class Inbox extends DurableObject<MuseBindings> {
         const contentType = response.headers.get('Content-Type')
         // A body with a known length streams straight into R2; otherwise it is buffered (bounded at 100 MB).
         const body = response.body && response.headers.has('Content-Length') ? response.body : await response.arrayBuffer()
-        await bucket.put(row.r2_key, body, { httpMetadata: { contentType: contentType ?? 'application/octet-stream' } })
+        // The object describes itself even without the database (spec 7.5); values are URI-encoded UTF-8.
+        await bucket.put(row.r2_key, body, {
+          httpMetadata: { contentType: contentType ?? 'application/octet-stream' },
+          customMetadata: {
+            group: encodeURIComponent(row.group_label ?? ''),
+            uploader: encodeURIComponent(row.uploader),
+            fileName: encodeURIComponent(row.file_name),
+            uploadedAt: new Date(row.received_at).toISOString(),
+          },
+        })
         line.setFileStatus(id, 'saved', null, contentType)
       } catch (error) {
         const gone = error instanceof LineApiError && (error.status === 404 || error.status === 410)
