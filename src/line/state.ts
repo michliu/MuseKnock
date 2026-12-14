@@ -3,6 +3,12 @@ import type { LineMessage } from './api.ts'
 
 export const pushMonthlyCap = 180
 const historyLifetime = 7 * 24 * 60 * 60 * 1000
+/** Bot message IDs in groups, for reply-to-trigger (spec 7.4). */
+export const botMessageLifetime = 7 * 24 * 60 * 60 * 1000
+/** Group context (spec 7.4, fixed values). */
+export const groupContext = { windowMs: 15 * 60 * 1000, maxMessages: 15, maxChars: 500 }
+
+export type ContextItem = { groupId: string; userId: string; messageId: string; text: string; at: number }
 export const pendingLifetime = 24 * 60 * 60 * 1000
 const taipeiOffsetMs = 8 * 60 * 60 * 1000 // Asia/Taipei has no daylight saving time.
 
@@ -73,6 +79,20 @@ export class LineState {
         at       INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS line_group_hits_by_group ON line_group_hits (group_id, at);
+      CREATE TABLE IF NOT EXISTS line_bot_messages (
+        message_id TEXT PRIMARY KEY,
+        group_id   TEXT NOT NULL,
+        sent_at    INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS line_group_context (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_id   TEXT NOT NULL,
+        user_id    TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        text       TEXT NOT NULL,
+        at         INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS line_group_context_by_group ON line_group_context (group_id, id);
     `)
   }
 
@@ -92,6 +112,8 @@ export class LineState {
   prune(now: number) {
     this.sql.exec('DELETE FROM line_delivery_state WHERE received_at < ?', now - historyLifetime)
     this.sql.exec('DELETE FROM line_pending_answers WHERE created_at < ?', now - pendingLifetime)
+    this.sql.exec('DELETE FROM line_bot_messages WHERE sent_at < ?', now - botMessageLifetime)
+    this.sql.exec('DELETE FROM line_group_context WHERE at < ?', now - groupContext.windowMs)
   }
 
   /** An answer Muse is still writing after the slow notice (spec 8.1). */
@@ -238,9 +260,49 @@ export class LineState {
   }
 
   disallowGroup(groupId: string) {
+    // Context and bot message IDs exist only for allowed groups: drop them with the entry.
+    this.sql.exec('DELETE FROM line_group_context WHERE group_id = ?', groupId)
+    this.sql.exec('DELETE FROM line_bot_messages WHERE group_id = ?', groupId)
     return this.sql.exec<{ group_id: string }>(
       'DELETE FROM line_allowed_groups WHERE group_id = ? RETURNING group_id', groupId,
     ).toArray().length > 0
+  }
+
+  recordBotMessages(groupId: string, messageIds: string[], now: number) {
+    for (const id of messageIds) {
+      this.sql.exec(
+        'INSERT INTO line_bot_messages (message_id, group_id, sent_at) VALUES (?, ?, ?) ON CONFLICT (message_id) DO NOTHING',
+        id, groupId, now,
+      )
+    }
+  }
+
+  isBotMessage(groupId: string, messageId: string) {
+    return this.sql.exec<{ message_id: string }>(
+      'SELECT message_id FROM line_bot_messages WHERE message_id = ? AND group_id = ?', messageId, groupId,
+    ).toArray().length > 0
+  }
+
+  /** Stores group text for context; callers pass only allowed groups. */
+  addContext(item: ContextItem) {
+    this.sql.exec(
+      `INSERT INTO line_group_context (group_id, user_id, message_id, text, at)
+       SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM line_group_context WHERE message_id = ?)`,
+      item.groupId, item.userId, item.messageId, item.text.slice(0, groupContext.maxChars), item.at, item.messageId,
+    )
+  }
+
+  /** Up to `maxMessages` earlier messages of the group within the window, oldest first. */
+  contextBefore(groupId: string, messageId: string, now: number): { userId: string; text: string }[] {
+    return this.sql.exec<{ user_id: string; text: string }>(
+      `SELECT user_id, text FROM (
+         SELECT id, user_id, text FROM line_group_context
+         WHERE group_id = ? AND at >= ?
+           AND id < COALESCE((SELECT id FROM line_group_context WHERE message_id = ?), 9007199254740991)
+         ORDER BY id DESC LIMIT ?
+       ) ORDER BY id`,
+      groupId, now - groupContext.windowMs, messageId, groupContext.maxMessages,
+    ).toArray().map((row) => ({ userId: row.user_id, text: row.text }))
   }
 
   groupLabel(groupId: string) {

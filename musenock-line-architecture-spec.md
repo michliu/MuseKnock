@@ -24,6 +24,7 @@ v1 原文保存在 `musenock-line-architecture-spec.v1.md`。v2 依據實際閱�
 | 14 | 新增 `/status` 指令、擁有者專用圖文選單、1 對 1 位置訊息轉交（Phase 6） | 狀態只能從 Worker 查；指令要記；Muse 無法得知使用者所在位置 |
 | 15 | 群組使用頻率限制；官方帳號離開群組時自動清除該群組設定（Phase 7） | 許可群組的所有成員都能觸發 Muse；被移出的群組仍留在白名單與 `list_line_targets` |
 | 16 | 回答引用原提問（`quoteToken`）：群組一律引用；1 對 1 只在延後送達時引用（Phase 8） | 群組訊息多時看不出 Muse 在回誰；延後送達的回答與原問題之間可能隔了其他訊息 |
+| 17 | 群組中回覆官方帳號的訊息即視同 `@Muse`；群組觸發時附上最近的前文給 Muse（Phase 9）。放寬「不存對話全文」：已許可群組的文字訊息短期暫存 15 分鐘 | 不 `@` 就無法追問；Muse 看不到「上面說的」是什麼 |
 
 ## 1. 文件目的與使用方式
 
@@ -198,6 +199,17 @@ flowchart LR
 {使用者原文}
 ```
 
+有前文時（第 7.4 節），前文放在提問之前：
+
+```text
+[LINE 群組「{群組標籤}」最近的對話，供參考]
+{發言者顯示名}：{內容}
+…
+---
+[LINE 群組「{群組標籤}」] {發言者顯示名}：
+{使用者原文}
+```
+
 1 對 1 位置訊息（`title`、`address` 為 LINE 選填欄位，沒有就省略該行）：
 
 ```text
@@ -227,6 +239,8 @@ flowchart LR
 - 群組預設送到上游選定的 active side chat；在群組內執行 `/chat` 可綁定該群組專屬的 side chat。
 - `room`（多人聊天室）不在範圍內，一律忽略。
 - **頻率限制（Phase 7，定版值）**：通過白名單與提及檢查的群組訊息，再依 60 秒滑動視窗計數：同一群組最多 8 則、同一成員最多 3 則。擁有者不受限制，也不計入。超過的訊息直接忽略，不回應、不轉給 Muse，只記一筆不含內容與 ID 的 log。被擋的訊息不計入次數。計數存在 `line_group_hits`，只存群組 ID、成員 ID 與時間，超過視窗即刪除。指令與「取回回答」不受此限制。
+- **回覆即觸發（Phase 9）**：在群組中「回覆」官方帳號送出的訊息（事件帶 `message.quotedMessageId`），視同 `@Muse`，同樣要先通過白名單與頻率限制。官方帳號在群組送出的訊息 ID 取自 Reply / Push API 回應的 `sentMessages[].id`，以字串解析（數值超過 JavaScript 安全整數），存在 `line_bot_messages`，保留 7 天。
+- **前文（Phase 9，定版值）**：已許可群組中的文字訊息（指令與「取回回答」除外，提及官方帳號的那段文字先移除）每則截斷至 500 字，存入 `line_group_context`，保留 15 分鐘。有人觸發 Muse 時，取同群組在這則之前、15 分鐘內最近 15 則，附在轉交文字前面（格式見第 7.2 節）；發言者顯示名在轉交時才查詢，不存。官方帳號自己的回答不存，Muse 已在 side chat 看過。未許可群組的訊息一律不存。`/disallow-group` 與離開群組時立即刪除該群組全部前文與訊息 ID。
 - **離開群組（Phase 7）**：收到 `leave` 事件（官方帳號被移出或群組解散）時，自動清除該群組的白名單紀錄、side chat 綁定、待取回回答、排隊中的主動通知與頻率計數；已在佇列中的訊息因投遞前會再查白名單，也不會送進 Muse。之後若再被邀回，須重新 `/allow-group`。
 
 ## 8. 出站流程：Muse 到 LINE
@@ -405,7 +419,7 @@ Muse 回答中以下列格式標記豐富 UI：
 
 ## 11. 資料模型
 
-狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列八張表（`line_guided_chats` 於 Phase 5、`line_pending_answers` 於 2026-12-13 慢回答修訂、`line_group_hits` 於 Phase 7 加入）。不存對話全文、不存圖片本體。
+狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列十張表（`line_guided_chats` 於 Phase 5、`line_pending_answers` 於 2026-12-13 慢回答修訂、`line_group_hits` 於 Phase 7、`line_bot_messages` 與 `line_group_context` 於 Phase 9 加入）。不存圖片本體。對話文字只有兩種短期暫存：待取回的回答（24 小時），以及已許可群組的前文（15 分鐘，第 7.4 節）；其餘一律不存。
 
 ```sql
 CREATE TABLE line_bindings (
@@ -457,6 +471,21 @@ CREATE TABLE line_pending_answers ( -- 待「取回回答」的回答（第 8.1 
 CREATE TABLE line_guided_chats (    -- 已收過 line-ui 說明的 side chat（第 8.5 節）
   side_chat_id TEXT PRIMARY KEY,
   guided_at    INTEGER NOT NULL
+);
+
+CREATE TABLE line_bot_messages (    -- 官方帳號在群組送出的訊息 ID（第 7.4 節），保留 7 天
+  message_id TEXT PRIMARY KEY,      -- LINE 回傳的數字 ID 超過 2^53，一律以字串保存
+  group_id   TEXT NOT NULL,
+  sent_at    INTEGER NOT NULL
+);
+
+CREATE TABLE line_group_context (   -- 已許可群組的前文（第 7.4 節），保留 15 分鐘
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id   TEXT NOT NULL,
+  user_id    TEXT NOT NULL,         -- 查不到發言者時為空字串
+  message_id TEXT NOT NULL,
+  text       TEXT NOT NULL,         -- 截斷至 500 字
+  at         INTEGER NOT NULL
 );
 
 CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節），只保留 60 秒內的紀錄
@@ -538,6 +567,7 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 | 6. 狀態、選單與位置 | `/status`、`scripts/line-richmenu.ts`、1 對 1 位置訊息轉交 | `/status` 數字正確；選單四格可用；分享位置後 Muse 能依位置回答 |
 | 7. 群組強化 | 群組頻率限制、`leave` 事件清除群組設定 | 成員連續提及超過上限時不回；移出官方帳號後 `list_line_targets` 不再列出該群組 |
 | 8. 引用原提問 | `quoteToken` 收存、群組回答與延後回答引用、引用被拒時重送 | 群組回答顯示引用的提問；1 對 1 取回的回答引用原問題 |
+| 9. 群組回覆觸發與前文 | `line_bot_messages`、`line_group_context`、`quotedMessageId` 判定、前文附加 | 回覆官方帳號訊息不 `@` 也會回答；問「上面那個」時 Muse 能依前文回答 |
 
 ## 15. 部署與驗收
 
@@ -587,3 +617,6 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 - [x] 群組回答與「回答較長」通知都引用提問的那則訊息（實機（群組回答）；「回答較長」通知的引用為程式路徑，未在群組實測）
 - [x] 1 對 1 即時回答不引用；經「取回回答」取回的回答引用原問題（實機）
 - [x] LINE 拒絕引用（400）時拿掉引用重送一次，且不改走 Push（單元測試）
+- [ ] 群組中回覆官方帳號的訊息、不 `@`，Muse 會回答；回覆其他成員的訊息不觸發
+- [ ] 群組觸發時，Muse 收到 15 分鐘內最近的前文；`/disallow-group` 後前文立即清除
+- [ ] 未許可群組的訊息不被暫存

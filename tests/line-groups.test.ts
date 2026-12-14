@@ -67,7 +67,8 @@ test('groups need the allowlist and an @mention; the speaker name is attached', 
     msg(group, 'U' + 'e'.repeat(32), '@Muse 我沒同意個資'),
   ])
   const rows = await worker.storedEvents()
-  assert.deepEqual(rows.map((r) => JSON.parse(r.text).relay), [
+  // The question is the last line; earlier group text arrives as context above it (spec 7.4).
+  assert.deepEqual(rows.map((r) => (JSON.parse(r.text).relay as string).split('\n').at(-1)), [
     '[LINE 群組「家人」] 小明：明天天氣？',
     '[LINE 群組「家人」] 群組成員：我沒同意個資',
   ])
@@ -162,12 +163,12 @@ test('in an allowed group, members are rate-limited, the owner is not, and leavi
   await post([ask(owner, '/allow-group')].map((e) => ({ ...e, message: { type: 'text', id: 'mx', text: '/allow-group' } })))
   await post([1, 2, 3, 4].map((i) => ask(friend, `q${i}`)))
   await post([1, 2, 3, 4].map((i) => ask(owner, `o${i}`)))
-  const relays = (await worker.storedEvents()).map((r) => JSON.parse(r.text).relay as string)
+  const relays = (await worker.storedEvents()).map((r) => (JSON.parse(r.text).relay as string).split('\n').at(-1)!)
   assert.equal(relays.filter((r) => r.includes('q')).length, groupRateLimit.perMember)
   assert.equal(relays.filter((r) => r.includes('：o')).length, 4)
 
   await post([{ type: 'leave', webhookEventId: 'L9', source: { type: 'group', groupId: group } }])
   await post([ask(owner, 'after leave')])
-  const after = (await worker.storedEvents()).map((r) => JSON.parse(r.text).relay as string)
+  const after = (await worker.storedEvents()).map((r) => (JSON.parse(r.text).relay as string).split('\n').at(-1)!)
   assert.ok(!after.some((r) => r.includes('after leave')))
 })
