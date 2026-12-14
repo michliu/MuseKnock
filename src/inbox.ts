@@ -23,8 +23,9 @@ import type { ContextItem } from './line/state.ts'
 import type { GroupFile } from './line/inbound.ts'
 import {
   classifyFile, fileKey, fileLinkLifetime, fileNote, filesListLimit, filesListText, hashToken, maxSaveAttempts, newLinkToken,
-  type FileEntry,
+  statusLabel, type FileEntry,
 } from './line/files.ts'
+import { documentText, DocTextError, maxReadableBytes, textPage } from './line/doctext.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -895,7 +896,7 @@ export class Inbox extends DurableObject<MuseBindings> {
       key: verdict.save ? fileKey(file.groupId, file.messageId, file.fileName, file.receivedAt) : null,
     })
     if (id === null) return
-    line.addContext({ groupId: file.groupId, userId: file.userId, messageId: file.messageId, text: `[檔案] ${file.fileName}`, at: file.receivedAt })
+    line.addContext({ groupId: file.groupId, userId: file.userId, messageId: file.messageId, text: `[檔案 #${id}] ${file.fileName}`, at: file.receivedAt })
     // LINE keeps content for an unspecified time: save now, without holding up the webhook.
     const others = line.pendingFileIds().filter((other) => other !== id)
     this.ctx.waitUntil((async () => {
@@ -939,6 +940,11 @@ export class Inbox extends DurableObject<MuseBindings> {
             uploadedAt: new Date(row.received_at).toISOString(),
           },
         })
+        // Retracted while downloading: the object must not outlive the record (spec 7.5).
+        if (line.fileForSave(id)?.status !== 'pending') {
+          await bucket.delete(row.r2_key)
+          return
+        }
         line.setFileStatus(id, 'saved', null, contentType)
       } catch (error) {
         const gone = error instanceof LineApiError && (error.status === 404 || error.status === 410)
@@ -987,10 +993,43 @@ export class Inbox extends DurableObject<MuseBindings> {
     }
   }
 
+  /** `read_line_file` (spec 10.3b): a saved document's text, one page at a time. */
+  async readLineFile(input: { id: number; offset?: number }) {
+    const entry = this.line.fileEntry(input.id)
+    if (!entry) return { error: '找不到這個檔案編號。請用 list_line_files 查詢。' }
+    const key = this.line.savedFileKey(input.id)
+    if (!key) return { error: `這個檔案目前無法讀取（${statusLabel(entry)}）。` }
+    const object = await this.env.LINE_FILES?.get(key)
+    if (!object) return { error: '儲存空間中找不到這個檔案。' }
+    if (object.size > maxReadableBytes) return { error: '檔案超過 20 MB，無法讀取文字。' }
+    let text: string
+    try {
+      text = await documentText(entry.fileName, new Uint8Array(await object.arrayBuffer()))
+    } catch (error) {
+      if (error instanceof DocTextError) return { error: error.message }
+      throw error
+    }
+    return {
+      id: entry.id, fileName: entry.fileName, group: entry.label, uploader: entry.uploader,
+      uploadedAt: new Date(entry.receivedAt).toISOString(), ...textPage(text, input.offset ?? 0),
+    }
+  }
+
   /** The download route's lookup: R2 key and name behind a live link, or null. */
   async resolveFileLink(token: string) {
     const row = this.line.fileByLink(await hashToken(token), Date.now())
     return row ? { key: row.r2_key, fileName: row.file_name, contentType: row.content_type } : null
+  }
+
+  /** `unsend` (spec 7.4/7.5): drop the text from context and the file from R2. */
+  async lineRetracted(messageIds: string[]) {
+    const keys = this.line.retract(messageIds)
+    if (keys.length) await this.env.LINE_FILES?.delete(keys)
+  }
+
+  /** `messageEdited` in a group: context keeps the edited text; nothing is re-sent to Muse. */
+  lineEdited(messageId: string, text: string) {
+    this.line.editContext(messageId, text)
   }
 
   /** `leave` event: the bot is no longer in the group, so forget it (spec 7.4). */

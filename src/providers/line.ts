@@ -77,6 +77,12 @@ export async function line(
   )
   if (twoWay(env)) {
     const { relayed, commands, groupCandidates, retrievals, leftGroups, groupContext, groupFiles } = routeEvents(env, parsed.data.events, Date.now())
+    if (retractedMessageIds.length) await inbox(env).lineRetracted(retractedMessageIds)
+    for (const event of parsed.data.events) {
+      if (event.type === 'messageEdited' && event.source?.type === 'group' && event.message?.type === 'text' && event.message.text !== undefined) {
+        await inbox(env).lineEdited(event.message.id, event.message.text)
+      }
+    }
     for (const file of groupFiles) await inbox(env).lineGroupFile(file)
     for (const groupId of leftGroups) await inbox(env).lineGroupLeft(groupId)
     const origin = new URL(request.url).origin

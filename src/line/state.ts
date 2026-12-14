@@ -333,6 +333,13 @@ export class LineState {
     ).toArray()[0] ?? null
   }
 
+  /** R2 key of a saved file, for reading its text (spec 7.6). */
+  savedFileKey(id: number) {
+    return this.sql.exec<{ r2_key: string }>(
+      "SELECT r2_key FROM line_files WHERE id = ? AND status = 'saved' AND r2_key IS NOT NULL", id,
+    ).toArray()[0]?.r2_key ?? null
+  }
+
   /** Counts an attempt; returns the new count. */
   startFileAttempt(id: number) {
     return this.sql.exec<{ attempts: number }>(
@@ -390,6 +397,26 @@ export class LineState {
        WHERE l.token_hash = ? AND l.expires_at > ? AND f.status = 'saved'`,
       tokenHash, now,
     ).toArray()[0] ?? null
+  }
+
+  /** `unsend` (spec 7.4/7.5): forget the text and the file; returns R2 keys to delete. */
+  retract(messageIds: string[]): string[] {
+    const ids = JSON.stringify(messageIds)
+    this.sql.exec('DELETE FROM line_group_context WHERE message_id IN (SELECT value FROM json_each(?))', ids)
+    const files = this.sql.exec<{ id: number; r2_key: string | null }>(
+      `SELECT id, r2_key FROM line_files WHERE message_id IN (SELECT value FROM json_each(?)) AND status != 'retracted'`, ids,
+    ).toArray()
+    this.sql.exec(
+      `UPDATE line_files SET status = 'retracted', reason = '上傳者已收回', r2_key = NULL
+       WHERE message_id IN (SELECT value FROM json_each(?))`, ids,
+    )
+    for (const file of files) this.sql.exec('DELETE FROM line_file_links WHERE file_id = ?', file.id)
+    return files.flatMap((file) => (file.r2_key ? [file.r2_key] : []))
+  }
+
+  /** `messageEdited`: the context keeps the latest text. */
+  editContext(messageId: string, text: string) {
+    this.sql.exec('UPDATE line_group_context SET text = ? WHERE message_id = ?', text.slice(0, groupContext.maxChars), messageId)
   }
 
   recordBotMessages(groupId: string, messageIds: string[], now: number) {

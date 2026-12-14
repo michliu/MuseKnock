@@ -26,6 +26,7 @@ type DeliveryControls = Pick<
   | 'sendLineLocation'
   | 'listLineTargets'
   | 'listLineFiles'
+  | 'readLineFile'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -314,6 +315,25 @@ export async function handleMcp(
       async (input) => {
         const listed = await inbox.listLineFiles(input, new URL(request.url).origin)
         return 'error' in listed ? failure('Unknown group label. Use list_line_targets.') : result(listed)
+      },
+    )
+
+    server.registerTool(
+      'read_line_file',
+      {
+        description:
+          'Read the text of a document saved from a LINE group (docx, pptx, xlsx, csv; up to 20 MB). Get the id from ' +
+          'list_line_files or from the "#id" in a group relay or file note. Long text comes in pages: pass nextOffset ' +
+          'as offset to continue. PDF and old doc/ppt/xls files cannot be read; offer the download link instead.',
+        inputSchema: {
+          id: z.number().int().positive().describe('File id (the number after #).'),
+          offset: z.number().int().min(0).optional().describe('Character offset; use nextOffset from the previous page.'),
+        },
+        annotations: readOnly,
+      },
+      async (input) => {
+        const read = await inbox.readLineFile(input)
+        return 'error' in read ? failure(String(read.error)) : result(read)
       },
     )
 

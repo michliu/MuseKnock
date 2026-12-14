@@ -6,7 +6,7 @@ export const maxSaveAttempts = 5
 export const fileLinkLifetime = 10 * 60 * 1000
 export const filesListLimit = 10
 
-export type FileStatus = 'pending' | 'saved' | 'skipped' | 'failed'
+export type FileStatus = 'pending' | 'saved' | 'skipped' | 'failed' | 'retracted'
 
 export type FileEntry = {
   id: number
@@ -63,16 +63,16 @@ export function formatSize(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
-const statusText: Record<FileStatus, string> = { pending: '保存中', saved: '已保存', skipped: '未保存', failed: '保存失敗' }
+const statusText: Record<FileStatus, string> = { pending: '保存中', saved: '已保存', skipped: '未保存', failed: '保存失敗', retracted: '已收回' }
 
 export function statusLabel(entry: Pick<FileEntry, 'status' | 'reason'>) {
   return entry.reason && entry.status !== 'saved' ? `${statusText[entry.status]}：${entry.reason}` : statusText[entry.status]
 }
 
 /** The side chat record for one file event (spec 7.5). */
-export function fileNote(label: string, entry: Pick<FileEntry, 'uploader' | 'fileName' | 'fileSize' | 'receivedAt' | 'status' | 'reason'>) {
+export function fileNote(label: string, entry: Pick<FileEntry, 'id' | 'uploader' | 'fileName' | 'fileSize' | 'receivedAt' | 'status' | 'reason'>) {
   const tail = entry.status === 'saved' ? '已保存。輸入 /files 取得下載連結。' : `${statusLabel(entry)}。`
-  return `[MuseKnock] LINE 群組「${label}」：${entry.uploader} 於 ${formatTime(entry.receivedAt)} 上傳「${entry.fileName}」（${formatSize(entry.fileSize)}），${tail}此訊息僅為紀錄，不需回覆。`
+  return `[MuseKnock] LINE 群組「${label}」：${entry.uploader} 於 ${formatTime(entry.receivedAt)} 上傳 #${entry.id}「${entry.fileName}」（${formatSize(entry.fileSize)}），${tail}此訊息僅為紀錄，不需回覆。`
 }
 
 /** The /files reply. `links` maps file id to a download URL for saved files. */

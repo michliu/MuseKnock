@@ -8,6 +8,7 @@ import {
 } from '../src/line/files.ts'
 import { LineState, type Sql } from '../src/line/state.ts'
 import { connect } from './mcp-client.ts'
+import { sampleDocx } from './zip.ts'
 import { startConfiguredWorker, waitForAssertion } from './worker.ts'
 
 const owner = 'U' + 'a'.repeat(32)
@@ -107,8 +108,30 @@ test('an existing line_files table gains group_label, filled from the allowlist'
   assert.equal(state.listFiles({ limit: 1 })[0].label, '測試')
 })
 
+test('unsend forgets context and retracts files; edits update context', () => {
+  const line = new LineState(memorySql())
+  line.allowGroup(group, owner, '家人', newYear)
+  line.addContext({ groupId: group, userId: friend, messageId: 'm1', text: '原文', at: newYear })
+  line.addContext({ groupId: group, userId: friend, messageId: 'm2', text: '保留', at: newYear })
+  const file = line.addFile({
+    groupId: group, groupLabel: '家人', messageId: 'f1', userId: friend, uploader: '小明', fileName: 'a.docx', fileSize: 1,
+    receivedAt: newYear, status: 'saved', reason: null, key: 'groups/k1',
+  })!
+  line.addFileLink('h1', file, newYear + 60_000)
+  line.editContext('m2', '已編輯')
+  assert.deepEqual(line.retract(['m1', 'f1', 'unknown']), ['groups/k1'])
+  assert.deepEqual(line.retract(['f1']), [])
+  assert.deepEqual(line.contextBefore(group, 'next', newYear).map((c) => c.text), ['已編輯'])
+  const entry = line.fileEntry(file)!
+  assert.equal(entry.status, 'retracted')
+  assert.equal(entry.reason, '上傳者已收回')
+  assert.equal(line.savedFileKey(file), null)
+  assert.equal(line.fileByLink('h1', newYear), null)
+})
+
 test('group files: allowed groups only, documents saved to R2, noted, listed with links, deletable', async (t) => {
   const pptx = new TextEncoder().encode('PK fake pptx bytes')
+  const docx = sampleDocx()
   const replies: any[] = []
   const worker = await startConfiguredWorker((async (request: Request) => {
     const url = new URL(request.url)
@@ -119,6 +142,9 @@ test('group files: allowed groups only, documents saved to R2, noted, listed wit
         'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
         'Content-Length': String(pptx.length),
       } })
+    }
+    if (url.hostname === 'api-data.line.me' && url.pathname === '/v2/bot/message/f3/content') {
+      return new Response(docx, { headers: { 'Content-Length': String(docx.length) } })
     }
     if (url.pathname === '/v2/bot/message/reply') { replies.push(await request.json()); return Response.json({}) }
     return Response.json({})
@@ -150,8 +176,8 @@ test('group files: allowed groups only, documents saved to R2, noted, listed wit
   await waitForAssertion(async () => {
     const relays = (await notes()).map((e) => e.relay as string)
     assert.equal(relays.length, 2)
-    assert.match(relays[0], /^\[MuseKnock\] LINE 群組「家人」：小明 於 \d{4}-\d\d-\d\d \d\d:\d\d 上傳「季報\.pptx」（18 B），已保存。/)
-    assert.match(relays[1], /上傳「photos\.zip」（99 B），未保存：類型不在保存範圍。/)
+    assert.match(relays[0], /^\[MuseKnock\] LINE 群組「家人」：小明 於 \d{4}-\d\d-\d\d \d\d:\d\d 上傳 #\d+「季報\.pptx」（18 B），已保存。/)
+    assert.match(relays[1], /上傳 #\d+「photos\.zip」（99 B），未保存：類型不在保存範圍。/)
   })
 
   await post(group, owner, { type: 'text', id: 't2', text: '/files' })
@@ -172,9 +198,34 @@ test('group files: allowed groups only, documents saved to R2, noted, listed wit
   assert.ok(!JSON.stringify(tool.structuredContent).includes(group))
   assert.equal((await admin.callTool({ name: 'list_line_files', arguments: { group: '沒有' } })).isError, true)
 
+  await post(group, friend, file('f3', '會議.docx', docx.length))
+  await waitForAssertion(async () => assert.equal((await notes()).length, 3))
+  const docxId = (await admin.callTool({ name: 'list_line_files', arguments: { query: '會議' } }) as any).structuredContent.files[0].id
+  const read = await admin.callTool({ name: 'read_line_file', arguments: { id: docxId } })
+  assert.equal((read.structuredContent as any).text, '季報 & 摘要\n營收 \t成長12%\n下一行\n項目\t金額\n營收\t1200')
+  assert.equal((read.structuredContent as any).group, '家人')
+  assert.equal((read.structuredContent as any).nextOffset, null)
+  const pptxRead = await admin.callTool({ name: 'read_line_file', arguments: { id: files[0].id } })
+  assert.equal(pptxRead.isError, true)
+  assert.equal((await admin.callTool({ name: 'read_line_file', arguments: { id: 9999 } })).isError, true)
+
   const id = /#(\d+) 季報\.pptx/.exec(listed)![1]
   await post(group, owner, { type: 'text', id: 't3', text: `/delfile ${id}` })
   assert.equal(replies.at(-1).messages[0].text, `已刪除 #${id}。`)
   assert.equal((await fetch(link)).status, 404)
   assert.equal((await fetch(new URL('/v1/files/not-a-real-token-at-all', worker.url))).status, 404)
+
+  await post(group, owner, { type: 'text', id: 't4', text: '/files 會議' })
+  const docxLink = /(http:\/\/[^\s]+\/v1\/files\/[A-Za-z0-9_-]+)/.exec(replies.at(-1).messages[0].text)![1]
+  assert.equal((await fetch(docxLink)).status, 200)
+  const body = JSON.stringify({ events: [{ type: 'unsend', webhookEventId: 'U1', source: { type: 'group', groupId: group, userId: friend }, unsend: { messageId: 'f3' } }] })
+  const signature = createHmac('sha256', secrets.LINE_CHANNEL_SECRET).update(body).digest('base64')
+  assert.equal((await fetch(new URL('/v1/hooks/line', worker.url), {
+    method: 'POST', body, headers: { 'Content-Type': 'application/json', 'X-Line-Signature': signature },
+  })).status, 200)
+  assert.equal((await fetch(docxLink)).status, 404)
+  const after = (await admin.callTool({ name: 'list_line_files', arguments: { query: '會議' } }) as any).structuredContent.files[0]
+  assert.equal(after.status, 'retracted')
+  assert.equal(after.downloadUrl, undefined)
+  assert.equal((await admin.callTool({ name: 'read_line_file', arguments: { id: docxId } })).isError, true)
 })
