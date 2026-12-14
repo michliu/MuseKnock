@@ -7,7 +7,7 @@ import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
-import { LineApiError, LineNotConfigured, lineApi, type LineBindings, type LineMessage } from './line/api.ts'
+import { LineApiError, LineNotConfigured, lineApi, withQuote, type LineBindings, type LineMessage } from './line/api.ts'
 import { imageRelay, type ImageRelay } from './line/image.ts'
 import { noAnswerText, notice, planRetrieve, retrieveButton, slowAt, slowNoticeText, stillWritingText, nothingPendingText } from './line/pending.ts'
 import { answerMessages, lineUiGuide, cardsMessage, locationMessage, withQuickReply, type CardInput, type LocationInput } from './line/ui.ts'
@@ -617,10 +617,14 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (guided && conversation.outcome !== 'sent') line.releaseGuide(sessionId)
     let answer = conversation.answer
     if (answer && !conversation.complete) answer += '\n\n（回答未完成）'
-    const messages = answer ? (answerMessages(answer).length ? answerMessages(answer) : textMessages(answer)) : []
+    const answered = answer ? (answerMessages(answer).length ? answerMessages(answer) : textMessages(answer)) : []
+    // Quote the question in groups always; in 1:1 only when the answer arrives late (spec 8.6).
+    const group = envelope.lineType === 'group'
+    const messages = group ? withQuote(answered, envelope.quoteToken) : answered
     // The Reply token already carried the slow notice: keep the answer for 「取回回答」, never Push.
     if (slowNotice && await slowNotice) {
-      line.finishPending(envelope.eventId, messages.length ? messages : textMessages(noAnswerText), Date.now())
+      const kept = messages.length ? messages : textMessages(noAnswerText)
+      line.finishPending(envelope.eventId, group ? kept : withQuote(kept, envelope.quoteToken), Date.now())
       line.finishDelivery(envelope.eventId, 'deferred', Date.now())
       return
     }
@@ -630,7 +634,8 @@ export class Inbox extends DurableObject<MuseBindings> {
     }
     try {
       await drainPushQueue(this.outbound).catch((error) => console.warn('LINE push queue drain failed', String(error)))
-      const result = await sendLine(this.outbound, envelope.lineId, messages, {
+      const late = Date.now() - envelope.receivedAt > replyWindow(this.env)
+      const result = await sendLine(this.outbound, envelope.lineId, late ? withQuote(messages, envelope.quoteToken) : messages, {
         eventId: envelope.eventId, receivedAt: envelope.receivedAt,
       })
       line.finishDelivery(envelope.eventId, outcomeOf(result), Date.now())
@@ -651,7 +656,8 @@ export class Inbox extends DurableObject<MuseBindings> {
     if (!token) return false
     line.startPending(envelope.eventId, envelope.lineId, Date.now())
     try {
-      await lineApi(this.env).reply(token, [notice(slowNoticeText)])
+      const quote = envelope.lineType === 'group' ? envelope.quoteToken : undefined
+      await lineApi(this.env).reply(token, withQuote([notice(slowNoticeText)], quote))
       return true
     } catch (error) {
       line.dropPending(envelope.eventId)

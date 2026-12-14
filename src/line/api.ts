@@ -24,6 +24,22 @@ export class LineNotConfigured extends Error {
   }
 }
 
+const quotable = new Set(['text', 'textV2', 'sticker'])
+
+/** Puts `quoteToken` on the first message LINE lets quote (text, textV2, sticker). */
+export function withQuote(messages: LineMessage[], quoteToken?: string): LineMessage[] {
+  if (!quoteToken) return messages
+  const i = messages.findIndex((m) => quotable.has(m.type))
+  if (i < 0) return messages
+  return messages.map((m, j) => (j === i ? { ...m, quoteToken } : m))
+}
+
+function withoutQuotes(messages: LineMessage[]) {
+  return messages.map(({ quoteToken: _quoteToken, ...m }) => m as LineMessage)
+}
+
+const hasQuote = (messages: LineMessage[]) => messages.some((m) => 'quoteToken' in m)
+
 export function lineApi(env: LineBindings) {
   const token = env.LINE_CHANNEL_ACCESS_TOKEN
   if (!token) throw new LineNotConfigured()
@@ -39,19 +55,36 @@ export function lineApi(env: LineBindings) {
     return response
   }
 
+  /** A quote LINE refuses (400) must not cost the answer: retry once without it. */
+  async function quoted(messages: LineMessage[], send: (messages: LineMessage[]) => Promise<unknown>) {
+    try {
+      await send(messages)
+    } catch (error) {
+      if (!(error instanceof LineApiError && error.status === 400 && hasQuote(messages))) throw error
+      console.warn('LINE refused the quote; sending without it')
+      await send(withoutQuotes(messages))
+    }
+  }
+
   return {
     async reply(replyToken: string, messages: LineMessage[]) {
-      await call('/v2/bot/message/reply', {
+      await quoted(messages, (m) => call('/v2/bot/message/reply', {
         method: 'POST',
-        body: JSON.stringify({ replyToken, messages }),
-      })
+        body: JSON.stringify({ replyToken, messages: m }),
+      }))
     },
     /** `retryKey` makes a retried push idempotent on LINE's side. */
     async push(to: string, messages: LineMessage[], retryKey: string = crypto.randomUUID()) {
-      await call('/v2/bot/message/push', {
-        method: 'POST',
-        headers: { 'X-Line-Retry-Key': retryKey },
-        body: JSON.stringify({ to, messages }),
+      // A retry without the quote is a different request, so it gets its own retry key.
+      let key = retryKey
+      await quoted(messages, (m) => {
+        const k = key
+        key = crypto.randomUUID()
+        return call('/v2/bot/message/push', {
+          method: 'POST',
+          headers: { 'X-Line-Retry-Key': k },
+          body: JSON.stringify({ to, messages: m }),
+        })
       })
     },
     async loading(chatId: string, loadingSeconds: number) {

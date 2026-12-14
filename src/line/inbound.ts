@@ -13,6 +13,7 @@ export type LineEvent = {
     id: string
     type: string
     text?: string
+    quoteToken?: string
     title?: string
     address?: string
     latitude?: number
@@ -30,6 +31,8 @@ export type LineEnvelope = {
   replyToken?: string
   receivedAt: number
   relay: string
+  /** The asker's message, quoted by group answers and delayed 1:1 answers (spec 8.6). */
+  quoteToken?: string
   /** 1:1 image: fetched from LINE only at delivery time (spec 7.3). */
   image?: { messageId: string }
 }
@@ -69,6 +72,7 @@ export type GroupCandidate = {
   replyToken?: string
   receivedAt: number
   text: string
+  quoteToken?: string
 }
 
 /** A tap on 「取回回答」: answered by the Worker, never sent to Muse. */
@@ -115,6 +119,12 @@ export function locationRelay(message: NonNullable<LineEvent['message']>): strin
     ...(address ? [`地址：${address}`] : []),
     `座標：${latitude}, ${longitude}`,
   ].join('\n')
+}
+
+/** LINE's tokens are short; anything odd is dropped rather than stored. */
+function quoteOf(message: NonNullable<LineEvent['message']>) {
+  const token = message.quoteToken
+  return token && token.length <= 512 && /^[!-~]+$/.test(token) ? token : undefined
 }
 
 function chatOf(source: LineEvent['source']): { chatId: string; chatType: Command['chatType'] } | null {
@@ -167,6 +177,7 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
         replyToken: event.replyToken,
         receivedAt,
         text: stripped,
+        quoteToken: quoteOf(event.message),
       })
       continue
     }
@@ -182,6 +193,7 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
       replyToken: event.replyToken,
       receivedAt,
       relay: image ? '' : location ?? '[LINE 1對1]\n' + text,
+      ...(quoteOf(event.message) ? { quoteToken: quoteOf(event.message) } : {}),
       ...(image ? { image: { messageId: event.message.id } } : {}),
     }
     routed.relayed.push({
