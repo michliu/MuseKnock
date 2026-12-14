@@ -3,6 +3,7 @@
 import type { LineBindings } from './api.ts'
 import { parseCommand, type Command } from './commands.ts'
 import { retrieveKeyword } from './pending.ts'
+import type { ContextItem } from './state.ts'
 
 export type LineEvent = {
   webhookEventId: string
@@ -14,6 +15,7 @@ export type LineEvent = {
     type: string
     text?: string
     quoteToken?: string
+    quotedMessageId?: string
     title?: string
     address?: string
     latitude?: number
@@ -73,6 +75,9 @@ export type GroupCandidate = {
   receivedAt: number
   text: string
   quoteToken?: string
+  /** True when the bot was @mentioned; otherwise the message must reply to a bot message. */
+  mentioned: boolean
+  quotedMessageId?: string
 }
 
 /** A tap on 「取回回答」: answered by the Worker, never sent to Muse. */
@@ -91,6 +96,8 @@ export type Routed = {
   retrievals: Retrieval[]
   /** Groups the bot left or was removed from (`leave` events). */
   leftGroups: string[]
+  /** Group text for the context buffer; the Inbox keeps it only for allowed groups (spec 7.4). */
+  groupContext: ContextItem[]
 }
 
 /** Removes the bot's own @mentions (isSelf) from the text; null when the bot is not mentioned. */
@@ -136,7 +143,7 @@ function chatOf(source: LineEvent['source']): { chatId: string; chatType: Comman
 
 export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: number): Routed {
   const owner = env.LINE_OWNER_USER_ID
-  const routed: Routed = { relayed: [], commands: [], groupCandidates: [], retrievals: [], leftGroups: [] }
+  const routed: Routed = { relayed: [], commands: [], groupCandidates: [], retrievals: [], leftGroups: [], groupContext: [] }
   if (!owner) return routed
   for (const event of events) {
     if (event.type === 'leave') {
@@ -164,11 +171,17 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
       })
       continue
     }
-    // Groups (spec 7): only text that @mentions the bot; images and rooms are ignored.
+    // Groups (spec 7.4): text that @mentions the bot or replies to a bot message; images and rooms are ignored.
     if (chat.chatType === 'group') {
       if (event.message.type !== 'text') continue
       const stripped = stripSelfMentions(event.message)
-      if (!stripped) continue
+      const body = (stripped ?? text).trim()
+      if (!body) continue
+      routed.groupContext.push({
+        groupId: chat.chatId, userId: source?.userId ?? '', messageId: event.message.id, text: body, at: receivedAt,
+      })
+      const quotedMessageId = /^\d{1,30}$/.test(event.message.quotedMessageId ?? '') ? event.message.quotedMessageId : undefined
+      if (stripped === null && !quotedMessageId) continue
       routed.groupCandidates.push({
         eventId: event.webhookEventId,
         messageId: event.message.id,
@@ -176,8 +189,10 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
         userId: source?.userId,
         replyToken: event.replyToken,
         receivedAt,
-        text: stripped,
+        text: body,
         quoteToken: quoteOf(event.message),
+        mentioned: stripped !== null,
+        ...(quotedMessageId ? { quotedMessageId } : {}),
       })
       continue
     }

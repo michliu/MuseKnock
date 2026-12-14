@@ -147,6 +147,11 @@ async function pushCost(env: LineBindings, to: string) {
   }
 }
 
+/** Bot messages in a group, so replying to them triggers Muse (spec 7.4). */
+function rememberSent(out: Outbound, to: string, ids: string[]) {
+  if (targetType(to) === 'group' && ids.length) out.state.recordBotMessages(to, ids, (out.now ?? Date.now)())
+}
+
 /** Sends `messages` (untagged) to `to`, by Reply when `reply` allows it, else by Push. */
 export async function sendLine(
   out: Outbound,
@@ -161,7 +166,7 @@ export async function sendLine(
     const token = out.state.takeReplyToken(reply.eventId)
     if (token) {
       try {
-        await api.reply(token, applyTag(messages, '[Reply]'))
+        rememberSent(out, to, await api.reply(token, applyTag(messages, '[Reply]')))
         return { route: 'reply', messages: messages.length }
       } catch (error) {
         // An expired or used token falls back to Push; anything else is a real failure.
@@ -180,7 +185,7 @@ export async function sendLine(
   const cost = await pushCost(out.env, to)
   if (used + cost > pushMonthlyCap) return { route: 'cap_reached', pushUsed: used }
   const n = used + cost
-  await api.push(to, applyTag(messages, `[Push ${n}/${pushMonthlyCap}]`))
+  rememberSent(out, to, await api.push(to, applyTag(messages, `[Push ${n}/${pushMonthlyCap}]`)))
   out.state.setPushUsed(month, n, t)
   return { route: 'push', messages: messages.length, pushUsed: n }
 }

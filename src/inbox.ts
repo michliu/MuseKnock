@@ -18,7 +18,8 @@ import { converse } from './line/reply.ts'
 import { runCommand, type Command, type CommandOps } from './line/commands.ts'
 import { drainPushQueue, outcomeOf, replyWindow, resolveTarget, sendLine, textMessages, type Outbound, type QuickReplyInput } from './line/send.ts'
 import { LineState, pushMonthlyCap, taipeiMonth } from './line/state.ts'
-import { groupRateLimit, type GroupAdmission } from './line/groups.ts'
+import { groupRateLimit, type Admitted, type GroupAdmission } from './line/groups.ts'
+import type { ContextItem } from './line/state.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
@@ -657,7 +658,8 @@ export class Inbox extends DurableObject<MuseBindings> {
     line.startPending(envelope.eventId, envelope.lineId, Date.now())
     try {
       const quote = envelope.lineType === 'group' ? envelope.quoteToken : undefined
-      await lineApi(this.env).reply(token, withQuote([notice(slowNoticeText)], quote))
+      const ids = await lineApi(this.env).reply(token, withQuote([notice(slowNoticeText)], quote))
+      if (envelope.lineType === 'group') line.recordBotMessages(envelope.lineId, ids, Date.now())
       return true
     } catch (error) {
       line.dropPending(envelope.eventId)
@@ -818,18 +820,24 @@ export class Inbox extends DurableObject<MuseBindings> {
    * Group gate (spec 7.4): event id to group label for messages from allowed groups that
    * are under the rate limit. The owner is exempt from the limit.
    */
-  admitGroupMessages(items: GroupAdmission[]): Record<string, string> {
-    const admitted: Record<string, string> = {}
+  admitGroupMessages(items: GroupAdmission[], context: ContextItem[] = []): Record<string, Admitted> {
+    const admitted: Record<string, Admitted> = {}
     const now = Date.now()
+    const line = this.line
+    line.prune(now)
+    // Context is kept only for allowed groups (spec 7.4).
+    for (const item of context) if (line.groupLabel(item.groupId)) line.addContext(item)
     for (const item of items) {
-      const label = this.line.groupLabel(item.groupId)
+      const label = line.groupLabel(item.groupId)
       if (!label) continue
+      // Without an @mention, the message must reply to something the bot sent in this group.
+      if (!item.mentioned && !(item.quotedMessageId && line.isBotMessage(item.groupId, item.quotedMessageId))) continue
       const owner = !!item.userId && item.userId === this.env.LINE_OWNER_USER_ID
       if (!owner && !this.line.admitGroupHit(item.groupId, item.userId ?? '', now, groupRateLimit)) {
         console.info('LINE group message rate-limited')
         continue
       }
-      admitted[item.eventId] = label
+      admitted[item.eventId] = { label, context: line.contextBefore(item.groupId, item.messageId, now) }
     }
     return admitted
   }
