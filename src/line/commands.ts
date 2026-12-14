@@ -2,7 +2,7 @@
 import type { LineMessage } from './api.ts'
 import { quickReply } from './send.ts'
 
-export type CommandName = 'chat' | 'allow-group' | 'disallow-group' | 'status' | 'help' | 'unknown'
+export type CommandName = 'chat' | 'allow-group' | 'disallow-group' | 'status' | 'files' | 'delfile' | 'help' | 'unknown'
 
 export type Command = {
   name: CommandName
@@ -11,6 +11,8 @@ export type Command = {
   chatId: string
   chatType: 'user' | 'group' | 'room'
   replyToken?: string
+  /** The Worker's public origin, for download links (spec 7.5). */
+  origin?: string
 }
 
 export type SideChatEntry = { name: string; sessionId: string }
@@ -37,9 +39,13 @@ export type CommandOps = {
   allowGroup(groupId: string, label: string): 'ok' | 'label_taken'
   disallowGroup(groupId: string): boolean
   status(chatId: string): Promise<StatusInfo>
+  /** The /files reply text (spec 7.5). */
+  files(cmd: Command): Promise<string>
+  /** Deletes a saved file; false when there is no such file. */
+  deleteFile(id: number): Promise<boolean>
 }
 
-const commands = new Set<CommandName>(['chat', 'allow-group', 'disallow-group', 'status', 'help'])
+const commands = new Set<CommandName>(['chat', 'allow-group', 'disallow-group', 'status', 'files', 'delfile', 'help'])
 const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
 const labelPattern = /^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._-]{0,19}$/u
 
@@ -60,6 +66,8 @@ export const helpText = [
   '/allow-group [標籤]：在群組中使用，允許這個群組連動',
   '/disallow-group：在群組中使用，取消這個群組的連動',
   '/status：查看本月 Push 用量、side chat 與待處理狀態',
+  '/files [關鍵字]：列出群組保存的檔案與下載連結',
+  '/delfile <編號>：刪除一個保存的檔案',
   '/help：顯示這份說明',
 ].join('\n')
 
@@ -142,6 +150,13 @@ export async function runCommand(cmd: Command, ops: CommandOps): Promise<LineMes
       return [text(ops.disallowGroup(cmd.chatId) ? '已取消這個群組的連動。' : '這個群組原本就沒有連動。')]
     case 'status':
       return [text(statusText(await ops.status(cmd.chatId)))]
+    case 'files':
+      return [text(await ops.files(cmd))]
+    case 'delfile': {
+      const id = /^#?(\d{1,9})$/.exec(cmd.arg)?.[1]
+      if (!id) return [text('請用 /delfile <編號>，編號見 /files 的 #。')]
+      return [text(await ops.deleteFile(Number(id)) ? `已刪除 #${id}。` : `找不到 #${id}。`)]
+    }
     case 'help':
       return [text(helpText)]
     default:

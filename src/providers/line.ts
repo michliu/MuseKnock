@@ -28,6 +28,8 @@ const webhook = z.object({
           text: z.string().optional(),
           quoteToken: z.string().optional(),
           quotedMessageId: z.string().optional(),
+          fileName: z.string().optional(),
+          fileSize: z.number().optional(),
           title: z.string().max(1000).optional(),
           address: z.string().max(1000).optional(),
           latitude: z.number().optional(),
@@ -74,9 +76,11 @@ export async function line(
     event.type === 'unsend' && event.unsend ? [event.unsend.messageId] : [],
   )
   if (twoWay(env)) {
-    const { relayed, commands, groupCandidates, retrievals, leftGroups, groupContext } = routeEvents(env, parsed.data.events, Date.now())
+    const { relayed, commands, groupCandidates, retrievals, leftGroups, groupContext, groupFiles } = routeEvents(env, parsed.data.events, Date.now())
+    for (const file of groupFiles) await inbox(env).lineGroupFile(file)
     for (const groupId of leftGroups) await inbox(env).lineGroupLeft(groupId)
-    for (const command of commands) await inbox(env).runLineCommand(command)
+    const origin = new URL(request.url).origin
+    for (const command of commands) await inbox(env).runLineCommand({ ...command, origin })
     for (const retrieval of retrievals) await inbox(env).retrieveLineAnswer(retrieval)
     const routed = [...relayed, ...(await relayGroups(env, groupCandidates, groupContext, (items, context) => inbox(env).admitGroupMessages(items, context)))]
     await Promise.all(

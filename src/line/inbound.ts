@@ -16,6 +16,8 @@ export type LineEvent = {
     text?: string
     quoteToken?: string
     quotedMessageId?: string
+    fileName?: string
+    fileSize?: number
     title?: string
     address?: string
     latitude?: number
@@ -35,6 +37,8 @@ export type LineEnvelope = {
   relay: string
   /** The asker's message, quoted by group answers and delayed 1:1 answers (spec 8.6). */
   quoteToken?: string
+  /** A record for the side chat only: posted without waiting for Muse's answer (spec 7.5). */
+  note?: true
   /** 1:1 image: fetched from LINE only at delivery time (spec 7.3). */
   image?: { messageId: string }
 }
@@ -98,6 +102,17 @@ export type Routed = {
   leftGroups: string[]
   /** Group text for the context buffer; the Inbox keeps it only for allowed groups (spec 7.4). */
   groupContext: ContextItem[]
+  /** Group file messages; the Inbox keeps them only for allowed groups (spec 7.5). */
+  groupFiles: GroupFile[]
+}
+
+export type GroupFile = {
+  groupId: string
+  userId: string
+  messageId: string
+  fileName: string
+  fileSize: number
+  receivedAt: number
 }
 
 /** Removes the bot's own @mentions (isSelf) from the text; null when the bot is not mentioned. */
@@ -143,7 +158,7 @@ function chatOf(source: LineEvent['source']): { chatId: string; chatType: Comman
 
 export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: number): Routed {
   const owner = env.LINE_OWNER_USER_ID
-  const routed: Routed = { relayed: [], commands: [], groupCandidates: [], retrievals: [], leftGroups: [], groupContext: [] }
+  const routed: Routed = { relayed: [], commands: [], groupCandidates: [], retrievals: [], leftGroups: [], groupContext: [], groupFiles: [] }
   if (!owner) return routed
   for (const event of events) {
     if (event.type === 'leave') {
@@ -173,6 +188,16 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
     }
     // Groups (spec 7.4): text that @mentions the bot or replies to a bot message; images and rooms are ignored.
     if (chat.chatType === 'group') {
+      if (event.message.type === 'file') {
+        const { fileName, fileSize } = event.message
+        if (typeof fileName === 'string' && fileName.trim() && typeof fileSize === 'number' && fileSize >= 0) {
+          routed.groupFiles.push({
+            groupId: chat.chatId, userId: source?.userId ?? '', messageId: event.message.id,
+            fileName: fileName.trim().slice(0, 255), fileSize, receivedAt,
+          })
+        }
+        continue
+      }
       if (event.message.type !== 'text') continue
       const stripped = stripSelfMentions(event.message)
       const body = (stripped ?? text).trim()

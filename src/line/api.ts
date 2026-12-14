@@ -55,11 +55,11 @@ export function lineApi(env: LineBindings) {
   if (!token) throw new LineNotConfigured()
   const auth = { Authorization: `Bearer ${token}` }
 
-  async function call(path: string, init: RequestInit = {}, base = api) {
+  async function call(path: string, init: RequestInit = {}, base = api, timeoutMs = 15_000) {
     const response = await fetch(base + path, {
       ...init,
       headers: { ...auth, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     })
     if (!response.ok) throw new LineApiError(response.status, await response.text().catch(() => ''))
     return response
@@ -109,6 +109,10 @@ export function lineApi(env: LineBindings) {
     },
     content(messageId: string) {
       return call(`/v2/bot/message/${encodeURIComponent(messageId)}/content`, {}, dataApi)
+    },
+    /** Large files (spec 7.5): the timeout covers streaming the whole body. */
+    fileContent(messageId: string) {
+      return call(`/v2/bot/message/${encodeURIComponent(messageId)}/content`, {}, dataApi, 5 * 60_000)
     },
     async groupMemberProfile(groupId: string, userId: string) {
       const response = await call(

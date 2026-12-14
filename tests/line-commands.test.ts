@@ -27,6 +27,8 @@ function fakeOps(overrides: Partial<CommandOps> = {}) {
     groupName: async () => '家人群組',
     allowGroup: (groupId, label) => { calls.push(`allow ${groupId} ${label}`); return 'ok' },
     disallowGroup: (groupId) => { calls.push(`disallow ${groupId}`); return true },
+    files: async (c) => { calls.push(`files ${c.chatId} ${c.arg}`); return 'files list' },
+    deleteFile: async (id) => { calls.push(`delfile ${id}`); return id === 7 },
     status: async (chatId) => {
       calls.push(`status ${chatId}`)
       return {
@@ -56,6 +58,15 @@ test('/chat lists side chats with quick replies and switches by number, name or 
   assert.deepEqual(calls, [`bind ${owner} work`, `bind ${owner} work`, `register ${id}`, `bind ${owner} chat-new`])
   const [missing] = await runCommand(cmd('chat', '9'), ops)
   assert.match(missing.text as string, /找不到/)
+})
+
+test('/files and /delfile pass through to the file store; /delfile needs a number', async () => {
+  const { ops, calls } = fakeOps()
+  assert.equal((await runCommand(cmd('files', '報告'), ops))[0].text, 'files list')
+  assert.equal((await runCommand(cmd('delfile', '#7'), ops))[0].text, '已刪除 #7。')
+  assert.equal((await runCommand(cmd('delfile', '8'), ops))[0].text, '找不到 #8。')
+  assert.match((await runCommand(cmd('delfile', 'abc'), ops))[0].text as string, /請用 \/delfile/)
+  assert.deepEqual(calls, [`files ${owner} 報告`, 'delfile 7', 'delfile 8'])
 })
 
 test('/status reports push usage, side chat, pending answers, queue and breaker', async () => {
