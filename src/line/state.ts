@@ -1,5 +1,6 @@
 // LINE tables (spec 11), kept apart from the upstream schema in src/store.ts.
 import type { LineMessage } from './api.ts'
+import type { FileEntry, FileStatus } from './files.ts'
 
 export const pushMonthlyCap = 180
 const historyLifetime = 7 * 24 * 60 * 60 * 1000
@@ -93,6 +94,26 @@ export class LineState {
         at         INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS line_group_context_by_group ON line_group_context (group_id, id);
+      CREATE TABLE IF NOT EXISTS line_files (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_id     TEXT NOT NULL,
+        message_id   TEXT NOT NULL UNIQUE,
+        user_id      TEXT NOT NULL,
+        uploader     TEXT NOT NULL,
+        file_name    TEXT NOT NULL,
+        file_size    INTEGER NOT NULL,
+        content_type TEXT,
+        received_at  INTEGER NOT NULL,
+        status       TEXT NOT NULL,
+        reason       TEXT,
+        attempts     INTEGER NOT NULL DEFAULT 0,
+        r2_key       TEXT
+      );
+      CREATE TABLE IF NOT EXISTS line_file_links (
+        token_hash TEXT PRIMARY KEY,
+        file_id    INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
     `)
   }
 
@@ -266,6 +287,91 @@ export class LineState {
     return this.sql.exec<{ group_id: string }>(
       'DELETE FROM line_allowed_groups WHERE group_id = ? RETURNING group_id', groupId,
     ).toArray().length > 0
+  }
+
+  /** Records a group file; null when this message was already recorded (redelivery). */
+  addFile(file: {
+    groupId: string; messageId: string; userId: string; uploader: string; fileName: string; fileSize: number
+    receivedAt: number; status: FileStatus; reason: string | null; key: string | null
+  }): number | null {
+    const row = this.sql.exec<{ id: number }>(
+      `INSERT INTO line_files (group_id, message_id, user_id, uploader, file_name, file_size, received_at, status, reason, r2_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (message_id) DO NOTHING RETURNING id`,
+      file.groupId, file.messageId, file.userId, file.uploader, file.fileName, file.fileSize,
+      file.receivedAt, file.status, file.reason, file.key,
+    ).toArray()[0]
+    return row?.id ?? null
+  }
+
+  fileEntry(id: number): FileEntry | null {
+    const groupId = this.sql.exec<{ group_id: string }>('SELECT group_id FROM line_files WHERE id = ?', id).toArray()[0]?.group_id
+    if (!groupId) return null
+    return this.listFiles({ groupId, limit: 1_000_000 }).find((e) => e.id === id) ?? null
+  }
+
+  fileForSave(id: number) {
+    return this.sql.exec<{ message_id: string; r2_key: string; file_size: number; attempts: number; status: string }>(
+      'SELECT message_id, r2_key, file_size, attempts, status FROM line_files WHERE id = ?', id,
+    ).toArray()[0] ?? null
+  }
+
+  /** Counts an attempt; returns the new count. */
+  startFileAttempt(id: number) {
+    return this.sql.exec<{ attempts: number }>(
+      'UPDATE line_files SET attempts = attempts + 1 WHERE id = ? RETURNING attempts', id,
+    ).toArray()[0]?.attempts ?? 0
+  }
+
+  setFileStatus(id: number, status: FileStatus, reason: string | null, contentType?: string | null) {
+    this.sql.exec(
+      'UPDATE line_files SET status = ?, reason = ?, content_type = COALESCE(?, content_type) WHERE id = ?',
+      status, reason, contentType ?? null, id,
+    )
+  }
+
+  pendingFileIds() {
+    return this.sql.exec<{ id: number }>("SELECT id FROM line_files WHERE status = 'pending' ORDER BY id").toArray().map((r) => r.id)
+  }
+
+  listFiles(filter: { groupId?: string; query?: string; limit: number }): FileEntry[] {
+    const where: string[] = []
+    const args: unknown[] = []
+    if (filter.groupId) { where.push('f.group_id = ?'); args.push(filter.groupId) }
+    if (filter.query) { where.push("f.file_name LIKE ? ESCAPE '\\'"); args.push('%' + filter.query.replace(/[\\%_]/g, (c) => '\\' + c) + '%') }
+    return this.sql.exec<{
+      id: number; group_id: string; label: string | null; uploader: string; file_name: string
+      file_size: number; received_at: number; status: FileStatus; reason: string | null
+    }>(
+      `SELECT f.id, f.group_id, g.label, f.uploader, f.file_name, f.file_size, f.received_at, f.status, f.reason
+       FROM line_files f LEFT JOIN line_allowed_groups g ON g.group_id = f.group_id
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+       ORDER BY f.id DESC LIMIT ?`,
+      ...args, filter.limit,
+    ).toArray().map((r) => ({
+      id: r.id, groupId: r.group_id, label: r.label, uploader: r.uploader, fileName: r.file_name,
+      fileSize: r.file_size, receivedAt: r.received_at, status: r.status, reason: r.reason,
+    }))
+  }
+
+  /** Removes the record and its links; returns the R2 key to delete, or undefined when unknown. */
+  deleteFile(id: number): { key: string | null } | undefined {
+    const row = this.sql.exec<{ r2_key: string | null }>('DELETE FROM line_files WHERE id = ? RETURNING r2_key', id).toArray()[0]
+    this.sql.exec('DELETE FROM line_file_links WHERE file_id = ?', id)
+    return row ? { key: row.r2_key } : undefined
+  }
+
+  addFileLink(tokenHash: string, fileId: number, expiresAt: number) {
+    this.sql.exec('INSERT INTO line_file_links (token_hash, file_id, expires_at) VALUES (?, ?, ?)', tokenHash, fileId, expiresAt)
+  }
+
+  /** A saved file behind a live link. */
+  fileByLink(tokenHash: string, now: number) {
+    this.sql.exec('DELETE FROM line_file_links WHERE expires_at <= ?', now)
+    return this.sql.exec<{ r2_key: string; file_name: string; content_type: string | null }>(
+      `SELECT f.r2_key, f.file_name, f.content_type FROM line_file_links l JOIN line_files f ON f.id = l.file_id
+       WHERE l.token_hash = ? AND l.expires_at > ? AND f.status = 'saved'`,
+      tokenHash, now,
+    ).toArray()[0] ?? null
   }
 
   recordBotMessages(groupId: string, messageIds: string[], now: number) {

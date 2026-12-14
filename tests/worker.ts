@@ -55,6 +55,7 @@ export async function startWorker(
       unsafeTriggerHandlers: true,
       cf: false,
       durableObjects: { INBOX: { className: 'Inbox', useSQLite: true } },
+      r2Buckets: ['LINE_FILES'],
       outboundService: outbound,
       bindings: Object.fromEntries(Object.entries({
         CREDENTIAL_ENCRYPTION_KEY: '12'.repeat(32),

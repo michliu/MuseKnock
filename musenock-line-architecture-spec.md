@@ -25,6 +25,7 @@ v1 原文保存在 `musenock-line-architecture-spec.v1.md`。v2 依據實際閱�
 | 15 | 群組使用頻率限制；官方帳號離開群組時自動清除該群組設定（Phase 7） | 許可群組的所有成員都能觸發 Muse；被移出的群組仍留在白名單與 `list_line_targets` |
 | 16 | 回答引用原提問（`quoteToken`）：群組一律引用；1 對 1 只在延後送達時引用（Phase 8） | 群組訊息多時看不出 Muse 在回誰；延後送達的回答與原問題之間可能隔了其他訊息 |
 | 17 | 群組中回覆官方帳號的訊息即視同 `@Muse`；群組觸發時附上最近的前文給 Muse（Phase 9）。放寬「不存對話全文」：已許可群組的文字訊息短期暫存 15 分鐘 | 不 `@` 就無法追問；Muse 看不到「上面說的」是什麼 |
+| 18 | 已許可群組中的文件類檔案永久保存到 Cloudflare R2，記錄上傳者與時間；新增 `/files`、`/delfile`、MCP 工具 `list_line_files`、下載路由與 side chat 通知（Phase 10） | 群組裡的簡報、PDF、試算表會在 LINE 過期，事後找不到 |
 
 ## 1. 文件目的與使用方式
 
@@ -125,6 +126,7 @@ flowchart LR
 | `POST /v1/hooks/line` | LINE Webhook 入口 | 驗 `X-Line-Signature`；body 大小上限沿用上游；以 `webhookEventId` 去重；`unsend` 事件刪除已排隊的對應文字 |
 | `POST /v1/hooks/custom` | 通用 webhook | 以 `HOOK_TOKEN` 做 Bearer 驗證 |
 | `POST /mcp` | Muse 連接器 | 路徑必須帶 `/mcp` 後綴；admin 才能呼叫發送工具，read 只能查狀態 |
+| `GET /v1/files/{token}` | 下載群組保存的檔案（Phase 10） | token 由 `/files` 或 `list_line_files` 產生，10 分鐘內有效、可重複下載；無效或過期一律回 404，不說明原因 |
 | `GET/POST /v1/setup/*` | 瀏覽器設定 | 設定連結一次性使用、10 分鐘有效 |
 
 ### 6.2 LINE Messaging API
@@ -243,6 +245,19 @@ flowchart LR
 - **前文（Phase 9，定版值）**：已許可群組中的文字訊息（指令與「取回回答」除外，提及官方帳號的那段文字先移除）每則截斷至 500 字，存入 `line_group_context`，保留 15 分鐘。有人觸發 Muse 時，取同群組在這則之前、15 分鐘內最近 15 則，附在轉交文字前面（格式見第 7.2 節）；發言者顯示名在轉交時才查詢，不存。官方帳號自己的回答不存，Muse 已在 side chat 看過。未許可群組的訊息一律不存。`/disallow-group` 與離開群組時立即刪除該群組全部前文與訊息 ID。
 - **離開群組（Phase 7）**：收到 `leave` 事件（官方帳號被移出或群組解散）時，自動清除該群組的白名單紀錄、side chat 綁定、待取回回答、排隊中的主動通知與頻率計數；已在佇列中的訊息因投遞前會再查白名單，也不會送進 Muse。之後若再被邀回，須重新 `/allow-group`。
 
+### 7.5 群組檔案保存（Phase 10，定版）
+
+- **範圍**：只保存已許可群組中 `message.type = file` 的檔案；未許可群組與 1 對 1 的檔案不處理。檔案訊息不觸發 Muse，也不受頻率限制。
+- **類型**：副檔名為 `pdf`、`ppt`、`pptx`、`xls`、`xlsx`、`doc`、`docx`、`csv` 才保存（不分大小寫）；其他類型只記錄檔名、上傳者與時間，狀態為「未保存」。超過 100 MB 也只記錄。
+- **時機**：LINE 不保證檔案內容保留多久，收到事件後立刻由 Inbox Durable Object 經 Content API 下載並串流寫入 R2，不等使用者要求。下載失敗時狀態留在「保存中」，之後每次收到群組檔案或執行 `/files` 時重試，最多 5 次，仍失敗即標為「保存失敗」。
+- **存放**：R2 bucket `museknock-line-files`（binding `LINE_FILES`），物件鍵 `groups/{groupId}/{YYYY-MM}/{messageId}-{安全化檔名}`，`Content-Type` 取 LINE 回應的值。永久保存，只有 `/delfile` 會刪除。未設定 `LINE_FILES` 時檔案一律只記錄。
+- **紀錄**：`line_files` 記錄群組、LINE 訊息 ID、上傳者 userId 與當時的顯示名、檔名、大小、收到時間（Asia/Taipei 顯示）、狀態與 R2 鍵。上傳者顯示名在收到時查一次並保存，查不到用「群組成員」。
+- **前文**：群組前文（第 7.4 節）加一行 `{上傳者}：[檔案] {檔名}`，讓 Muse 知道群組剛傳了什麼。
+- **side chat 通知**：每個檔案事件都在該群組綁定的 side chat 留一筆紀錄，例如 `[MuseKnock] LINE 群組「家人」：小明 於 12/14 10:23 上傳「報告.pptx」（2.3 MB），已保存。輸入 /files 取得下載連結。此訊息僅為紀錄，不需回覆。` 通知經同一個投遞佇列送出（信封標記為紀錄），只送出、不等待 Muse 回答，避免干擾正在等待中的回答。
+- **下載**：`/files` 與 `list_line_files` 為每個已保存的檔案產生隨機 token（只存 SHA-256），10 分鐘內有效；`GET /v1/files/{token}` 由 Worker 直接從 R2 串流，以原檔名下載。
+- **刪除**：`/disallow-group` 與離開群組都不刪除已保存的檔案（永久保存為定版決策）；只有 `/delfile` 會刪。
+- **隱私**：這會永久保存群組成員上傳的檔案。擁有者應告知群組成員。
+
 ## 8. 出站流程：Muse 到 LINE
 
 ### 8.1 回覆層：等待 Muse 回答
@@ -338,6 +353,8 @@ Muse 回答中以下列格式標記豐富 UI：
 | `/chat <編號／標籤／URL>` | 切換「目前所在聊天」綁定的 side chat；給 URL 時先以上游驗證流程確認 side chat 存在再註冊 |
 | `/allow-group [標籤]` | 許可目前所在群組，寫入 `line_allowed_groups`；未給標籤時用群組名稱。標籤與其他群組重複時拒絕並請擁有者換名。在 1 對 1 中使用則回覆「請在群組中使用」 |
 | `/disallow-group` | 移除目前所在群組的白名單紀錄，立即生效 |
+| `/files [關鍵字]` | 列出保存的群組檔案（第 7.5 節）：在群組中只列該群組，在 1 對 1 列所有群組；最多 10 筆，新到舊；附 10 分鐘有效的下載連結 |
+| `/delfile <編號>` | 刪除一個保存的檔案（R2 物件與紀錄），編號見 `/files` 的 `#` |
 | `/status` | 回覆狀態：本月 Push 用量（自有計數與 LINE 回報值）、目前聊天綁定的 side chat、此聊天待取回的回答數、排隊中的主動通知數、斷路器狀態。查 LINE 用量失敗時該欄顯示「查詢失敗」，其餘照常 |
 | `/help` | 回覆指令一覽 |
 | `取回回答`（不加斜線） | 取回暫存的慢回答，規則見第 8.1 節；群組中任何成員可用 |
@@ -413,13 +430,27 @@ Muse 回答中以下列格式標記豐富 UI：
 }
 ```
 
+### 10.3a `list_line_files`（Phase 10）
+
+admin 限定。列出保存的群組檔案，新到舊：
+
+```ts
+{
+  group?: string,   // 群組標籤；省略為全部群組
+  query?: string,   // 檔名關鍵字
+  limit?: number    // 1–20，預設 10
+}
+```
+
+回傳每筆的編號、群組標籤、檔名、大小、上傳者顯示名、時間、狀態，已保存者附 10 分鐘有效的下載連結。不回傳任何 LINE ID。
+
 ### 10.4 發送函式
 
 回覆層與 MCP 工具共用 `src/line/send.ts`：輸入「收件人、message 物件陣列、可選的 replyToken 與 received_at」，內部完成切段、尾標、Reply / Push 判定、計數與佇列，不得有繞過計數器的發送路徑。
 
 ## 11. 資料模型
 
-狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列十張表（`line_guided_chats` 於 Phase 5、`line_pending_answers` 於 2026-12-13 慢回答修訂、`line_group_hits` 於 Phase 7、`line_bot_messages` 與 `line_group_context` 於 Phase 9 加入）。不存圖片本體。對話文字只有兩種短期暫存：待取回的回答（24 小時），以及已許可群組的前文（15 分鐘，第 7.4 節）；其餘一律不存。
+狀態存放在上游同一個 Durable Object 的 SQLite。上游既有表（`events`、`side_chats` 等）不改結構；本 fork 新增下列十二張表（`line_files` 與 `line_file_links` 於 Phase 10 加入；`line_guided_chats` 於 Phase 5、`line_pending_answers` 於 2026-12-13 慢回答修訂、`line_group_hits` 於 Phase 7、`line_bot_messages` 與 `line_group_context` 於 Phase 9 加入）。不存圖片本體。對話文字只有兩種短期暫存：待取回的回答（24 小時），以及已許可群組的前文（15 分鐘，第 7.4 節）；其餘一律不存。
 
 ```sql
 CREATE TABLE line_bindings (
@@ -488,6 +519,28 @@ CREATE TABLE line_group_context (   -- 已許可群組的前文（第 7.4 節）
   at         INTEGER NOT NULL
 );
 
+CREATE TABLE line_files (           -- 群組檔案紀錄（第 7.5 節），永久保存，/delfile 刪除
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,  -- /files 顯示的編號
+  group_id      TEXT NOT NULL,
+  message_id    TEXT NOT NULL UNIQUE,
+  user_id       TEXT NOT NULL,
+  uploader      TEXT NOT NULL,      -- 收到當時的顯示名
+  file_name     TEXT NOT NULL,
+  file_size     INTEGER NOT NULL,
+  content_type  TEXT,
+  received_at   INTEGER NOT NULL,
+  status        TEXT NOT NULL,      -- pending / saved / skipped / failed
+  reason        TEXT,               -- skipped 或 failed 的原因
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  r2_key        TEXT
+);
+
+CREATE TABLE line_file_links (      -- 下載連結（第 7.5 節），10 分鐘有效
+  token_hash TEXT PRIMARY KEY,      -- token 的 SHA-256
+  file_id    INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
 CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節），只保留 60 秒內的紀錄
   group_id TEXT NOT NULL,
   user_id  TEXT NOT NULL,           -- 查不到發言者時為空字串
@@ -507,6 +560,7 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 |---|---|---|
 | `LINE_CHANNEL_SECRET` | Secret | Webhook 驗簽（上游已有） |
 | `LINE_CHANNEL_ACCESS_TOKEN` | Secret | Reply / Push / Content / Profile API（fork 新增） |
+| `LINE_FILES` | R2 binding | 群組檔案保存（Phase 10），bucket `museknock-line-files`。未設定時檔案只記錄不保存 |
 | `LINE_OWNER_USER_ID` | 變數 | 擁有者的 LINE userId（fork 新增）。未設定時 LINE 維持上游行為：事件以 JSON 通知轉進 side chat、不回覆 |
 | `LINE_REPLY_WINDOW_MS` | 變數（僅測試用） | 只能把 50 秒的 Reply 門檻調小（1,000～50,000），用來在驗收時強制走 Push；正式運作時不設定 |
 | `MUSE_SDK_TOKEN` | Secret | Muse gadget 協定連線 |
@@ -568,6 +622,7 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 | 7. 群組強化 | 群組頻率限制、`leave` 事件清除群組設定 | 成員連續提及超過上限時不回；移出官方帳號後 `list_line_targets` 不再列出該群組 |
 | 8. 引用原提問 | `quoteToken` 收存、群組回答與延後回答引用、引用被拒時重送 | 群組回答顯示引用的提問；1 對 1 取回的回答引用原問題 |
 | 9. 群組回覆觸發與前文 | `line_bot_messages`、`line_group_context`、`quotedMessageId` 判定、前文附加 | 回覆官方帳號訊息不 `@` 也會回答；問「上面那個」時 Muse 能依前文回答 |
+| 10. 群組檔案保存 | R2 bucket、`line_files`、下載路由、`/files`、`/delfile`、`list_line_files`、side chat 通知 | 群組傳 pptx／pdf／xlsx 後能用 `/files` 下載，紀錄上傳者與時間 |
 
 ## 15. 部署與驗收
 
@@ -620,3 +675,7 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 - [x] 群組中回覆官方帳號的訊息、不 `@`，Muse 會回答；回覆其他成員的訊息不觸發（實機）
 - [x] 群組觸發時，Muse 收到 15 分鐘內最近的前文；`/disallow-group` 後前文立即清除（實機；15 分鐘與 15 則上限為單元測試）
 - [x] 未許可群組的訊息不被暫存（整合測試）
+- [ ] 已許可群組傳 pptx、pdf、xlsx 後，side chat 收到上傳紀錄；`/files` 列出檔名、上傳者、時間，連結可下載原檔
+- [ ] 其他類型（例如 zip）只記錄為「未保存」；未許可群組的檔案不記錄
+- [ ] `/delfile <編號>` 刪除後 `/files` 不再列出，舊連結回 404；連結 10 分鐘後失效
+- [ ] `list_line_files` 依群組標籤與關鍵字列出檔案並附下載連結

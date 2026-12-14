@@ -8,5 +8,6 @@
   "durable_objects": {
     "bindings": [{ "name": "INBOX", "class_name": "Inbox" }]
   },
+  "r2_buckets": [{ "binding": "LINE_FILES", "bucket_name": "museknock-line-files" }],
   "exports": { "Inbox": { "type": "durable-object", "storage": "sqlite" } }
 }

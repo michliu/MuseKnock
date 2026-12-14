@@ -20,12 +20,19 @@ import { drainPushQueue, outcomeOf, replyWindow, resolveTarget, sendLine, textMe
 import { LineState, pushMonthlyCap, taipeiMonth } from './line/state.ts'
 import { groupRateLimit, type Admitted, type GroupAdmission } from './line/groups.ts'
 import type { ContextItem } from './line/state.ts'
+import type { GroupFile } from './line/inbound.ts'
+import {
+  classifyFile, fileKey, fileLinkLifetime, fileNote, filesListLimit, filesListText, hashToken, maxSaveAttempts, newLinkToken,
+  type FileEntry,
+} from './line/files.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
 
 export type MuseBindings = MuseDeviceBindings & LineBindings & {
+  /** Group file storage (spec 7.5). */
+  LINE_FILES?: R2Bucket
   CIRCUIT_BREAKER?: string
   CREDENTIAL_ENCRYPTION_KEY?: string
   DISCORD_CHANNEL_ID?: string
@@ -582,7 +589,6 @@ export class Inbox extends DurableObject<MuseBindings> {
       queue.finish(event.id, event.attempt, 'sent')
       return
     }
-    line.beginDelivery(envelope.eventId, envelope.lineId, envelope.replyToken, envelope.receivedAt)
     // A /chat binding overrides the destination recorded when the event was accepted.
     let sessionId = event.sessionId
     const bound = line.bindingFor(envelope.lineId)
@@ -598,6 +604,17 @@ export class Inbox extends DurableObject<MuseBindings> {
         }
       }
     }
+    // Records (spec 7.5) are posted only: no answer is awaited, so a turn in progress is not disturbed.
+    if (envelope.note) {
+      let outcome: Outcome = 'unknown'
+      try {
+        outcome = await sendSideChat(vm, device.nodeId, sessionId, envelope.relay)
+      } finally {
+        queue.finish(event.id, event.attempt, outcome)
+      }
+      return
+    }
+    line.beginDelivery(envelope.eventId, envelope.lineId, envelope.replyToken, envelope.receivedAt)
     let relay: ImageRelay = { message: envelope.relay }
     if (envelope.image) relay = await imageRelay(this.env, envelope.image.messageId)
     const guided = line.claimGuide(sessionId, Date.now())
@@ -717,6 +734,19 @@ export class Inbox extends DurableObject<MuseBindings> {
       },
       allowGroup: (groupId, label) => line.allowGroup(groupId, label, this.env.LINE_OWNER_USER_ID ?? '', Date.now()),
       disallowGroup: (groupId) => line.disallowGroup(groupId),
+      files: async (cmd) => {
+        this.retryPendingFiles()
+        const inGroup = cmd.chatType === 'group'
+        const entries = line.listFiles({ groupId: inGroup ? cmd.chatId : undefined, query: cmd.arg || undefined, limit: filesListLimit })
+        const scope = inGroup ? (line.groupLabel(cmd.chatId) ?? '這個群組') : null
+        return filesListText(entries, await this.fileLinks(entries, cmd.origin ?? ''), scope, cmd.arg)
+      },
+      deleteFile: async (id) => {
+        const removed = line.deleteFile(id)
+        if (!removed) return false
+        if (removed.key) await this.env.LINE_FILES?.delete(removed.key)
+        return true
+      },
       status: async (chatId) => {
         const now = Date.now()
         line.prune(now)
@@ -840,6 +870,118 @@ export class Inbox extends DurableObject<MuseBindings> {
       admitted[item.eventId] = { label, context: line.contextBefore(item.groupId, item.messageId, now) }
     }
     return admitted
+  }
+
+  private savingFiles = new Set<number>()
+
+  /** A file posted in a group (spec 7.5): record it, keep documents in R2, note it in the side chat. */
+  async lineGroupFile(file: GroupFile) {
+    const line = this.line
+    const label = line.groupLabel(file.groupId)
+    if (!label) return
+    let uploader = '群組成員'
+    if (file.userId) {
+      try {
+        uploader = (await lineApi(this.env).groupMemberProfile(file.groupId, file.userId)).displayName?.trim().slice(0, 50) || uploader
+      } catch {
+        // Members who have not consented have no profile; the file is still kept.
+      }
+    }
+    const verdict = classifyFile(file.fileName, file.fileSize, !!this.env.LINE_FILES)
+    const id = line.addFile({
+      groupId: file.groupId, messageId: file.messageId, userId: file.userId, uploader,
+      fileName: file.fileName, fileSize: file.fileSize, receivedAt: file.receivedAt,
+      status: verdict.save ? 'pending' : 'skipped', reason: verdict.save ? null : verdict.reason,
+      key: verdict.save ? fileKey(file.groupId, file.messageId, file.fileName, file.receivedAt) : null,
+    })
+    if (id === null) return
+    line.addContext({ groupId: file.groupId, userId: file.userId, messageId: file.messageId, text: `[檔案] ${file.fileName}`, at: file.receivedAt })
+    // LINE keeps content for an unspecified time: save now, without holding up the webhook.
+    const others = line.pendingFileIds().filter((other) => other !== id)
+    this.ctx.waitUntil((async () => {
+      await Promise.allSettled([this.saveLineFile(id), ...others.map((other) => this.saveLineFile(other))])
+      const entry = line.fileEntry(id)
+      if (entry) await this.noteLineFile(file, label, entry)
+    })().catch((error) => console.warn('LINE group file handling failed', String(error))))
+  }
+
+  private async noteLineFile(file: GroupFile, label: string, entry: FileEntry) {
+    const envelope: LineEnvelope = {
+      v: 1, eventId: `file-${file.messageId}`, lineId: file.groupId, lineType: 'group',
+      receivedAt: file.receivedAt, relay: fileNote(label, entry), note: true,
+    }
+    await this.enqueue({ source: 'line', key: envelope.eventId, type: 'message', text: JSON.stringify(envelope) })
+  }
+
+  /** Downloads one pending file from LINE into R2; counts attempts and gives up after five. */
+  private async saveLineFile(id: number) {
+    if (this.savingFiles.has(id)) return
+    this.savingFiles.add(id)
+    const line = this.line
+    try {
+      const row = line.fileForSave(id)
+      if (!row || row.status !== 'pending') return
+      const bucket = this.env.LINE_FILES
+      if (!bucket) return line.setFileStatus(id, 'skipped', '未設定儲存空間')
+      const attempts = line.startFileAttempt(id)
+      try {
+        const response = await lineApi(this.env).fileContent(row.message_id)
+        const contentType = response.headers.get('Content-Type')
+        // A body with a known length streams straight into R2; otherwise it is buffered (bounded at 100 MB).
+        const body = response.body && response.headers.has('Content-Length') ? response.body : await response.arrayBuffer()
+        await bucket.put(row.r2_key, body, { httpMetadata: { contentType: contentType ?? 'application/octet-stream' } })
+        line.setFileStatus(id, 'saved', null, contentType)
+      } catch (error) {
+        const gone = error instanceof LineApiError && (error.status === 404 || error.status === 410)
+        if (gone) line.setFileStatus(id, 'failed', 'LINE 上的檔案已過期')
+        else if (attempts >= maxSaveAttempts) line.setFileStatus(id, 'failed', '多次下載失敗')
+        console.warn('LINE file save failed', error instanceof LineApiError ? error.status : String(error))
+      }
+    } finally {
+      this.savingFiles.delete(id)
+    }
+  }
+
+  /** Saved files with fresh 10-minute links (spec 7.5). */
+  private async fileLinks(entries: FileEntry[], origin: string) {
+    const links = new Map<number, string>()
+    const now = Date.now()
+    for (const entry of entries) {
+      if (entry.status !== 'saved') continue
+      const token = newLinkToken()
+      this.line.addFileLink(await hashToken(token), entry.id, now + fileLinkLifetime)
+      links.set(entry.id, `${origin}/v1/files/${token}`)
+    }
+    return links
+  }
+
+  private retryPendingFiles() {
+    const pending = this.line.pendingFileIds()
+    if (pending.length) this.ctx.waitUntil(Promise.allSettled(pending.map((id) => this.saveLineFile(id))))
+  }
+
+  /** `list_line_files` (spec 10.3a): no LINE IDs leave the Worker. */
+  async listLineFiles(input: { group?: string; query?: string; limit?: number }, origin: string) {
+    const line = this.line
+    this.retryPendingFiles()
+    const groupId = input.group ? line.groupByLabel(input.group) : undefined
+    if (input.group && !groupId) return { error: 'unknown_group' as const }
+    const entries = line.listFiles({ groupId: groupId ?? undefined, query: input.query?.trim() || undefined, limit: input.limit ?? filesListLimit })
+    const links = await this.fileLinks(entries, origin)
+    return {
+      files: entries.map((e) => ({
+        id: e.id, group: e.label, fileName: e.fileName, size: e.fileSize, uploader: e.uploader,
+        uploadedAt: new Date(e.receivedAt).toISOString(), status: e.status,
+        ...(e.reason ? { reason: e.reason } : {}), ...(links.has(e.id) ? { downloadUrl: links.get(e.id) } : {}),
+      })),
+      linkValidMinutes: fileLinkLifetime / 60_000,
+    }
+  }
+
+  /** The download route's lookup: R2 key and name behind a live link, or null. */
+  async resolveFileLink(token: string) {
+    const row = this.line.fileByLink(await hashToken(token), Date.now())
+    return row ? { key: row.r2_key, fileName: row.file_name, contentType: row.content_type } : null
   }
 
   /** `leave` event: the bot is no longer in the group, so forget it (spec 7.4). */

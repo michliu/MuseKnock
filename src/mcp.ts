@@ -25,6 +25,7 @@ type DeliveryControls = Pick<
   | 'sendLineCards'
   | 'sendLineLocation'
   | 'listLineTargets'
+  | 'listLineFiles'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -295,6 +296,25 @@ export async function handleMcp(
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       },
       async (input) => sentResult(await inbox.sendLineLocation(input)),
+    )
+
+    server.registerTool(
+      'list_line_files',
+      {
+        description:
+          'List documents saved from allowed LINE groups (pdf, ppt/pptx, xls/xlsx, doc/docx, csv), newest first, with uploader, ' +
+          'time and a download link valid for 10 minutes. Other file types appear as not saved.',
+        inputSchema: {
+          group: z.string().min(1).max(64).optional().describe('A group label from list_line_targets; omit for all groups.'),
+          query: z.string().min(1).max(100).optional().describe('Part of the file name.'),
+          limit: z.number().int().min(1).max(20).optional().describe('Default 10.'),
+        },
+        annotations: readOnly,
+      },
+      async (input) => {
+        const listed = await inbox.listLineFiles(input, new URL(request.url).origin)
+        return 'error' in listed ? failure('Unknown group label. Use list_line_targets.') : result(listed)
+      },
     )
 
   }

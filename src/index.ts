@@ -18,6 +18,7 @@ import { twilio } from './providers/twilio.ts'
 import { wecom } from './providers/wecom.ts'
 import { x } from './providers/x.ts'
 import { customWebhook, inbox, type WorkerEnv } from './webhook.ts'
+import { contentDisposition } from './line/files.ts'
 
 export { Inbox } from './inbox.ts'
 
@@ -231,6 +232,26 @@ mcp.use(
 )
 mcp.all('/', (c) => handleMcp(c.req.raw, inbox(c.env), c.get('role')))
 app.route('/mcp', mcp)
+
+// Group file downloads (spec 7.5): a 10-minute token from /files or list_line_files. Every miss is a bare 404.
+app.get('/v1/files/:token', async (c) => {
+  const token = c.req.param('token')
+  const bucket = c.env.LINE_FILES
+  if (!bucket || !/^[A-Za-z0-9_-]{20,64}$/.test(token)) return c.notFound()
+  const file = await inbox(c.env).resolveFileLink(token)
+  const object = file && await bucket.get(file.key)
+  if (!file || !object) return c.notFound()
+  return new Response(object.body, {
+    headers: {
+      'Content-Type': file.contentType ?? object.httpMetadata?.contentType ?? 'application/octet-stream',
+      'Content-Length': String(object.size),
+      'Content-Disposition': contentDisposition(file.fileName),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    },
+  })
+})
 
 export default {
   fetch: app.fetch,
