@@ -255,7 +255,7 @@ flowchart LR
 - **類型**：副檔名為 `pdf`、`ppt`、`pptx`、`xls`、`xlsx`、`doc`、`docx`、`csv` 才保存（不分大小寫）；其他類型只記錄檔名、上傳者與時間，狀態為「未保存」。超過 100 MB 也只記錄。
 - **時機**：LINE 不保證檔案內容保留多久，收到事件後立刻由 Inbox Durable Object 經 Content API 下載並串流寫入 R2，不等使用者要求。下載失敗時狀態留在「保存中」，之後每次收到群組檔案或執行 `/files` 時重試，最多 5 次，仍失敗即標為「保存失敗」。
 - **存放**：R2 bucket `museknock-line-files`（binding `LINE_FILES`），物件鍵 `groups/{groupId}/{YYYY-MM}/{messageId}-{安全化檔名}`，`Content-Type` 取 LINE 回應的值。永久保存，只有 `/delfile` 會刪除。物件另帶 custom metadata：`group`、`uploader`、`fileName`（皆為 URI 編碼的 UTF-8）與 `uploadedAt`（ISO 8601），不靠資料庫也能辨認來源。未設定 `LINE_FILES` 時檔案一律只記錄。
-- **紀錄**：`line_files` 記錄群組 ID 與收到當時的群組標籤（之後群組被取消許可或移出仍可辨認；群組改名後顯示新標籤）、LINE 訊息 ID、上傳者 userId 與當時的顯示名、檔名、大小、收到時間（Asia/Taipei 顯示）、狀態與 R2 鍵。上傳者顯示名在收到時查一次並保存，查不到用「群組成員」。
+- **紀錄**：`line_files` 記錄群組 ID 與收到當時的群組標籤（之後群組被取消許可或移出仍可辨認；群組改名後顯示新標籤）、LINE 訊息 ID、上傳者 userId 與當時的顯示名、檔名、大小、收到時間（Asia/Taipei 顯示）、狀態與 R2 鍵。上傳者顯示名在收到時查一次並保存，查不到用「群組成員」。檔名若為網址編碼（例如轉傳的檔案送來 `%E7%8E%8B…`）且能完整還原，收到時先還原再記錄；還原失敗則保留原樣。既有紀錄在升級時一次還原（R2 物件鍵不變）。
 - **前文**：群組前文（第 7.4 節）加一行 `{上傳者}：[檔案 #{編號}] {檔名}`，讓 Muse 知道群組剛傳了什麼，並可用編號呼叫 `read_line_file`。
 - **side chat 通知**：每個檔案事件都在該群組綁定的 side chat 留一筆紀錄，例如 `[MuseKnock] LINE 群組「家人」：小明 於 12/14 10:23 上傳 #12「報告.pptx」（2.3 MB），已保存。輸入 /files 取得下載連結。此訊息僅為紀錄，不需回覆。` 通知經同一個投遞佇列送出（信封標記為紀錄），只送出、不等待 Muse 回答，避免干擾正在等待中的回答。
 - **下載**：`/files` 與 `list_line_files` 為每個已保存的檔案產生隨機 token（只存 SHA-256），10 分鐘內有效；`GET /v1/files/{token}` 由 Worker 直接從 R2 串流，以原檔名下載。

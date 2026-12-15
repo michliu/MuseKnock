@@ -3,6 +3,7 @@
 import type { LineBindings } from './api.ts'
 import { parseCommand, type Command } from './commands.ts'
 import { retrieveKeyword } from './pending.ts'
+import { decodeFileName } from './files.ts'
 import type { ContextItem } from './state.ts'
 
 export type LineEvent = {
@@ -193,7 +194,7 @@ export function routeEvents(env: LineBindings, events: LineEvent[], receivedAt: 
         if (typeof fileName === 'string' && fileName.trim() && typeof fileSize === 'number' && fileSize >= 0) {
           routed.groupFiles.push({
             groupId: chat.chatId, userId: source?.userId ?? '', messageId: event.message.id,
-            fileName: fileName.trim().slice(0, 255), fileSize, receivedAt,
+            fileName: decodeFileName(fileName.trim()).slice(0, 255), fileSize, receivedAt,
           })
         }
         continue

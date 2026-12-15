@@ -1,6 +1,6 @@
 // LINE tables (spec 11), kept apart from the upstream schema in src/store.ts.
 import type { LineMessage } from './api.ts'
-import type { FileEntry, FileStatus } from './files.ts'
+import { decodeFileName, type FileEntry, type FileStatus } from './files.ts'
 
 export const pushMonthlyCap = 180
 const historyLifetime = 7 * 24 * 60 * 60 * 1000
@@ -128,6 +128,13 @@ export class LineState {
         `UPDATE line_files SET group_label = (SELECT label FROM line_allowed_groups g WHERE g.group_id = line_files.group_id)
          WHERE group_label IS NULL`,
       )
+    }
+    // Names recorded before decodeFileName existed.
+    for (const row of this.sql.exec<{ id: number; file_name: string }>(
+      "SELECT id, file_name FROM line_files WHERE file_name LIKE '%!%%' ESCAPE '!'",
+    ).toArray()) {
+      const decoded = decodeFileName(row.file_name)
+      if (decoded !== row.file_name) this.sql.exec('UPDATE line_files SET file_name = ? WHERE id = ?', decoded, row.id)
     }
   }
 

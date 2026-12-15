@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Response } from 'miniflare'
 import {
-  classifyFile, contentDisposition, fileKey, filesListText, formatSize, formatTime, safeFileName, type FileEntry,
+  classifyFile, contentDisposition, decodeFileName, fileKey, filesListText, formatSize, formatTime, safeFileName, type FileEntry,
 } from '../src/line/files.ts'
 import { LineState, type Sql } from '../src/line/state.ts'
 import { connect } from './mcp-client.ts'
@@ -106,6 +106,21 @@ test('an existing line_files table gains group_label, filled from the allowlist'
   const state = new LineState(sql)
   state.disallowGroup(group)
   assert.equal(state.listFiles({ limit: 1 })[0].label, '測試')
+})
+
+test('URL-encoded file names are decoded on receipt and in existing records', () => {
+  assert.equal(decodeFileName('645_2027_Q1_%E9%96%8B%E6%A8%93.pdf'), '645_2027_Q1_開樓.pdf')
+  assert.equal(decodeFileName('季報 100%.docx'), '季報 100%.docx')
+  assert.equal(decodeFileName('bad%E9.docx'), 'bad%E9.docx')
+  assert.equal(decodeFileName('plain.docx'), 'plain.docx')
+  const sql = memorySql()
+  const line = new LineState(sql)
+  line.addFile({
+    groupId: group, groupLabel: '家人', messageId: 'f9', userId: friend, uploader: '小明', fileName: '%E7%8E%8B.docx', fileSize: 1,
+    receivedAt: newYear, status: 'saved', reason: null, key: 'k',
+  })
+  const reopened = new LineState(sql)
+  assert.equal(reopened.listFiles({ limit: 5 })[0].fileName, '王.docx')
 })
 
 test('unsend forgets context and retracts files; edits update context', () => {

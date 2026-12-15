@@ -33,6 +33,16 @@ export function classifyFile(fileName: string, fileSize: number, storage: boolea
   return { save: true }
 }
 
+/** LINE sometimes delivers forwarded file names URL-encoded (`%E7%8E%8B…`): show them decoded. */
+export function decodeFileName(fileName: string) {
+  if (!/%[0-9A-Fa-f]{2}/.test(fileName)) return fileName
+  try {
+    return decodeURIComponent(fileName).normalize('NFC') || fileName
+  } catch {
+    return fileName
+  }
+}
+
 /** Keeps letters, digits, CJK and a few marks so the key is readable and safe. */
 export function safeFileName(fileName: string) {
   const cleaned = fileName.normalize('NFC').replace(/[^\p{L}\p{N}\p{M}._ -]+/gu, '_').replace(/\s+/g, ' ').trim()
