@@ -17,6 +17,7 @@ import { telegram } from './providers/telegram.ts'
 import { twilio } from './providers/twilio.ts'
 import { wecom } from './providers/wecom.ts'
 import { x } from './providers/x.ts'
+import { dollMaxQuestionChars } from './doll.ts'
 import { customWebhook, inbox, type WorkerEnv } from './webhook.ts'
 import { contentDisposition } from './line/files.ts'
 
@@ -50,6 +51,42 @@ app.post(
   bearerAuth<WorkerEnv>({ verifyToken: (token, c) => matches(token, c.env.HOOK_TOKEN) }),
   customWebhook,
 )
+
+// Doll provider (doll-worker.md): FloatLayer asks, Muse answers in the
+// dedicated side chat, the app polls /v1/doll/answer with the returned id.
+const dollAuth = bearerAuth<WorkerEnv>({ verifyToken: (token, c) => matches(token, c.env.DOLL_TOKEN) })
+const dollConfigured: MiddlewareHandler<WorkerEnv> = async (c, next) => {
+  if (!c.env.DOLL_TOKEN) return c.json({ status: 'error', error: 'doll_not_configured' }, 503)
+  return next()
+}
+app.post(
+  '/v1/doll/ask',
+  bodyLimit({ maxSize: 32 * 1024 }),
+  checkTokenRoles,
+  dollConfigured,
+  dollAuth,
+  async (c) => {
+    const body: unknown = await c.req.json().catch(() => null)
+    const question = body && typeof body === 'object' && 'question' in body
+      ? (body as { question: unknown }).question : null
+    if (typeof question !== 'string' || !question.trim() || question.length > dollMaxQuestionChars)
+      return c.json({ status: 'error', error: 'invalid_question' }, 400)
+    const result = await inbox(c.env).dollAsk(question.trim())
+    if ('error' in result) {
+      const status = result.error === 'rate_limited' ? 429 : 503
+      if (status === 429) c.header('Retry-After', '60')
+      return c.json({ status: 'error', error: result.error }, status)
+    }
+    return c.json({ id: result.id }, 202)
+  },
+)
+app.get('/v1/doll/answer', checkTokenRoles, dollConfigured, dollAuth, async (c) => {
+  const id = c.req.query('id')?.toLowerCase() ?? ''
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))
+    return c.json({ status: 'error', error: 'invalid_id' }, 400)
+  const answer = await inbox(c.env).dollAnswer(id)
+  return answer ? c.json(answer) : c.json({ status: 'error', error: 'not_found' }, 404)
+})
 
 const pairingInput = museDeviceSchema.omit({ access: true }).extend({
   replaces: z.string().regex(/^[0-9a-f]{64}$/).optional(),

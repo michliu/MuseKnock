@@ -13,7 +13,9 @@
     "check": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "test": "tsx --test tests/*.test.*",
     "deploy:local": "wrangler deploy --minify --secrets-file .dev.vars",
-    "pair": "tsx scripts/pair.ts"
+    "pair": "tsx scripts/pair.ts",
+    "dev:doll": "wrangler dev --config wrangler.doll.jsonc",
+    "deploy:doll": "wrangler deploy --config wrangler.doll.jsonc --minify"
   },
   "dependencies": {
     "@bufbuild/protobuf": "2.17.0",

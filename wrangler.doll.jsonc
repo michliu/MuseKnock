@@ -1,0 +1,15 @@
+{
+  // Doll-only deployment (doll-worker.md). Separate Worker from
+  // museknock-line: its own pairing, Durable Object and secrets.
+  // Deploy: npx wrangler deploy --config wrangler.doll.jsonc --minify
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "museknock-doll",
+  "keep_vars": true,
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-19",
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "durable_objects": {
+    "bindings": [{ "name": "INBOX", "class_name": "Inbox" }]
+  },
+  "exports": { "Inbox": { "type": "durable-object", "storage": "sqlite" } }
+}

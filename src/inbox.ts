@@ -6,6 +6,7 @@ import type { BrowserSetupView } from './browser-setup-page.ts'
 import { createCircuitBreaker } from './circuit-breaker.ts'
 import { CredentialStore, CredentialStoreError } from './credential-store.ts'
 import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
+import { dollAnswerTimeoutMs, dollAnswerView, dollMessage, dollRecordLifetimeMs, parseDollEnvelope, type DollEnvelope, type DollRecord } from './doll.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
 import { LineApiError, LineNotConfigured, lineApi, withQuote, type LineBindings, type LineMessage } from './line/api.ts'
 import { imageRelay, type ImageRelay } from './line/image.ts'
@@ -566,6 +567,8 @@ export class Inbox extends DurableObject<MuseBindings> {
   private async deliver(device: MuseDevice, vm: Vm, event: Claim) {
     const envelope = event.source === 'line' ? parseEnvelope(event.text) : null
     if (envelope) return this.deliverLine(device, vm, event, envelope)
+    const doll = event.source === 'doll' ? parseDollEnvelope(event.text) : null
+    if (doll) return this.deliverDoll(device, vm, event, doll)
     const queue = this.queue
     const { attempt, sessionId, vmId: _vmId, ...notification } = event
     const message =
@@ -665,6 +668,56 @@ export class Inbox extends DurableObject<MuseBindings> {
       line.finishDelivery(envelope.eventId, 'failed', Date.now())
       console.warn('LINE answer delivery failed', error instanceof LineApiError ? error.status : String(error))
     }
+  }
+
+  /** Doll question (doll-worker.md): post to the active side chat, keep the answer for polling. */
+  async dollAsk(question: string) {
+    const id = crypto.randomUUID()
+    const createdAt = Date.now()
+    const kv = this.ctx.storage.kv
+    for (const [key, record] of kv.list<DollRecord>({ prefix: 'doll:' }))
+      if (createdAt - record.createdAt > dollRecordLifetimeMs) kv.delete(key)
+    kv.put(`doll:${id}`, { status: 'pending', createdAt } satisfies DollRecord)
+    const envelope: DollEnvelope = { v: 1, id, question, createdAt }
+    const receipt = await this.enqueue({ source: 'doll', key: id, type: 'question', text: JSON.stringify(envelope) })
+    if ('state' in receipt) return { id } as const
+    const error = 'limited' in receipt ? 'rate_limited'
+      : 'noDestination' in receipt ? 'no_destination'
+      : 'missingDevice' in receipt ? 'not_paired' : 'unavailable'
+    kv.put(`doll:${id}`, { status: 'error', error, createdAt, finishedAt: Date.now() } satisfies DollRecord)
+    return { error } as const
+  }
+
+  dollAnswer(id: string) {
+    const record = this.ctx.storage.kv.get<DollRecord>(`doll:${id}`)
+    return record ? dollAnswerView(record, Date.now()) : null
+  }
+
+  private async deliverDoll(device: MuseDevice, vm: Vm, event: Claim, envelope: DollEnvelope) {
+    const queue = this.queue
+    const kv = this.ctx.storage.kv
+    let finished = false
+    const conversation = await converse(vm, device.nodeId, event.sessionId, {
+      message: dollMessage(envelope.question),
+      answerTimeoutMs: dollAnswerTimeoutMs,
+      onPosted: (outcome) => {
+        finished = true
+        queue.finish(event.id, event.attempt, outcome)
+      },
+    })
+    if (!finished) queue.finish(event.id, event.attempt, conversation.outcome)
+    const record: DollRecord = conversation.answer
+      ? {
+          status: 'done',
+          answer: conversation.complete ? conversation.answer : `${conversation.answer}\n\n（回答未完成）`,
+          createdAt: envelope.createdAt, finishedAt: Date.now(),
+        }
+      : {
+          status: 'error',
+          error: conversation.outcome === 'sent' ? 'no_answer' : conversation.outcome,
+          createdAt: envelope.createdAt, finishedAt: Date.now(),
+        }
+    kv.put(`doll:${envelope.id}`, record)
   }
 
   /** Replies 「回答較長…」 with the event's token; true when the answer is now deferred (spec 8.1). */
