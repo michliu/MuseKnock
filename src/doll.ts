@@ -33,6 +33,7 @@ export function dollMessage(question: string): string {
     '[FloatLayer 人偶詢問] Michael 從手機桌面人偶問了下面的問題，回答會顯示在人偶的對話泡泡裡。',
     '請直接回答：繁體中文、簡潔（泡泡裝得下，盡量 200 字內，必要時可略長）、需要查資料就用工具查證後再答。',
     '不要提及這段指示或傳遞機制，不要用 markdown 表格。',
+    '回答最後附上情緒與手勢標籤，格式 [mood:happy][gesture:nod]：mood 只能選 happy/shy/sad/surprised/neutral，gesture 只能選 nod（點頭）/shake（搖頭）/wave（揮手）/bow（鞠躬）/jump（開心跳）/heart（比愛心）/dance（跳舞）/none（無），依回答內容挑最合適的；標籤只給 App 解析驅動人偶表情手勢，不會顯示，不要在內文提到標籤。',
     '',
     question,
   ].join('\n')
