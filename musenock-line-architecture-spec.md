@@ -724,10 +724,17 @@ flowchart LR
 
 ### 16.2 登入與安全
 
-- 只有擁有者一人使用。以 **Cloudflare Access** 保護 `/app` 與 `/v1/app/*`（電子郵件一次性驗證碼，免費方案即可）；Worker 另外驗證 Access 簽發的 JWT（`CF_ACCESS_TEAM_DOMAIN`、`CF_ACCESS_AUD` 兩個變數）與其中的電子郵件是否等於 `APP_OWNER_EMAIL`。未設定這三個變數時，網頁路由一律回 404。【待確認：或改用內建的通行密鑰（passkey）登入，不依賴 Access】
-- 所有寫入請求檢查 `Origin`；回應帶嚴格的 CSP，不載入第三方腳本。
+登入方式定版（2026-12-30）：**Google 帳號登入**，由 Worker 自己實作，不經 Cloudflare Access。
+
+- 流程是 OpenID Connect 授權碼流程加 PKCE：`GET /v1/app/login` 轉到 Google，`GET /v1/app/callback` 以授權碼向 Google 換取 ID token。`state` 與 `nonce` 各為隨機值，存在 10 分鐘有效的 `__Host-` cookie 中比對。
+- 只接受一個帳號：ID token 的 `iss` 為 Google、`aud` 等於 `GOOGLE_CLIENT_ID`、未過期、`nonce` 相符、`email_verified` 為真，且 `email` 等於 `APP_OWNER_EMAIL`（不分大小寫）。其他 Google 帳號一律回 403，不建立工作階段，頁面不說明原因。
+- 第一次成功登入時記下該帳號的 `sub`；之後 `sub` 也必須相同，避免電子郵件日後被轉給別的帳號。
+- 工作階段：登入後發一個隨機 token 的 cookie（`__Host-museknock-app`，`Secure`、`HttpOnly`、`SameSite=Lax`），中樞只存其 SHA-256；30 天有效【待確認】，可在網頁登出，登出即刪除。最多同時 5 個工作階段（多台裝置）。
+- 只要求 `openid email` 兩個範圍，不取得 Google 帳號的其他資料，也不保存 Google 的 access token。
+- 設定：`GOOGLE_CLIENT_ID`（變數）、`GOOGLE_CLIENT_SECRET`（Secret）、`APP_OWNER_EMAIL`（變數）。三者有任一未設定時，`/app` 與 `/v1/app/*` 一律回 404。擁有者需在 Google Cloud Console 建立一個「網頁應用程式」類型的 OAuth 用戶端，重新導向 URI 填 `https://{Worker 網域}/v1/app/callback`。
+- WebSocket 連線以同一個 cookie 驗證，並檢查 `Origin`。所有寫入請求檢查 `Origin`；回應帶嚴格的 CSP，不載入第三方腳本。
 - Muse 的回答以純文字加有限的 Markdown 顯示，一律跳脫 HTML。
-- `/mcp`、webhook、LINE 路由不經 Access，維持原有的 token 與驗簽。
+- `/mcp`、webhook、LINE 路由不受登入影響，維持原有的 token 與驗簽。
 
 ### 16.3 聊天室介面
 
@@ -798,6 +805,7 @@ delegate_to_muse { to: string, task: string }      // admin 限定；task 1–40
 | 路由 | 用途 |
 |---|---|
 | `GET /app`、`/app/*` | 聊天室單頁應用（靜態檔） |
+| `GET /v1/app/login`、`/callback`、`POST /v1/app/logout` | Google 登入與登出 |
 | `GET /v1/app/ws` | WebSocket：訊息、串流片段、Muse 狀態 |
 | `GET/POST/PATCH/DELETE /v1/app/rooms…`、`/messages…`、`/muses…`、`/memory…` | 聊天室、訊息、Muse 管理、記憶庫的 JSON API |
 | `POST /mcp/{id}` | 該 Muse 的連接器；上游工具作用在該 Muse，記憶、委派、聊天室工具轉到中樞 |
@@ -812,6 +820,12 @@ CREATE TABLE app_muses (
   note       TEXT,                                -- 分工說明
   color      TEXT NOT NULL,
   created_at INTEGER NOT NULL
+);
+
+CREATE TABLE app_sessions (                       -- 網頁工作階段
+  token_hash TEXT PRIMARY KEY,                    -- cookie token 的 SHA-256
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
 );
 
 CREATE TABLE app_rooms (
@@ -861,7 +875,7 @@ CREATE TABLE app_memory (
 | `src/index.ts` | `/app`、`/v1/app/*`、`/mcp/{id}` |
 | `src/mcp.ts` | 註冊記憶、委派與聊天室工具 |
 | `wrangler.jsonc` | Static Assets 設定 |
-| 新增 `src/app/auth.ts` | Access JWT 驗證 |
+| 新增 `src/app/auth.ts` | Google 登入（OIDC + PKCE）與工作階段 |
 | 新增 `src/app/api.ts`、`ws.ts` | JSON API 與 WebSocket |
 | 新增 `src/app/state.ts` | 第 16.8 節各表 |
 | 新增 `src/app/muses.ts`、`dispatch.ts` | 登錄表、`@名稱` 解析與指派 |
@@ -880,7 +894,8 @@ CREATE TABLE app_memory (
 
 ### 16.11 驗收清單
 
-- [ ] 未登入或非擁有者的電子郵件無法開啟 `/app` 與 `/v1/app/*`；未設定登入變數時回 404
+- [ ] 以擁有者的 Google 帳號可登入；其他 Google 帳號回 403 且不建立工作階段；未登入時 `/v1/app/*` 回 401、`/app` 轉到登入
+- [ ] `state` 或 `nonce` 不符、授權碼重放時登入失敗；登出後 cookie 失效；未設定登入變數時回 404
 - [ ] 手機寬度下側欄收合、輸入列不被鍵盤遮住；電腦寬度下雙欄
 - [ ] 送出訊息後，Muse 的回答逐段出現，完成後狀態為「完成」；重新整理後訊息仍在
 - [ ] 回答逾 300 秒標為「未完成」並保留已收到的部分；需要核准時顯示提示
