@@ -756,7 +756,16 @@ flowchart LR
 - 改名、改分工說明、設為聊天室預設、重新配對、移除（清除其配對、憑證與佇列；中樞的 Muse 不能移除）。
 - 顯示每個 Muse 的配對狀態、斷路器狀態與佇列長度；可在此重設斷路器。
 - 名稱規則：1～12 字，文字或數字，不含空白與 `@`，不分大小寫且不可重複，不可為 `all`。上限 5 個【待確認】。
-- 每個 Muse 帳號各自在 Muse 中新增連接器，URL 為 `/mcp/{id}`（頁面上可複製）。原本的 `/mcp` 等同中樞。token 沿用同一組 admin / read / recovery【待確認：是否每個 Muse 各一個】。
+- 每個 Muse 帳號各自在 Muse 中新增連接器，URL 為 `/mcp/{id}`（頁面上可複製），並使用**該 Muse 專屬的 MCP token**（2026-12-30 定版，見下）。
+
+#### MCP token：每個 Muse 各自一個
+
+- 新增 Muse 時由中樞產生一個隨機 token（32 位元組，前綴 `mkm_`），在網頁上**只顯示一次**供複製到該 Muse 帳號的連接器；中樞只保存其 SHA-256，之後無法再顯示。
+- `/mcp/{id}` 只接受該 `id` 的 token，比對採固定時間；拿 A 的 token 打 B 的路徑、或打 `/mcp`，一律 401。
+- 這個 token 的權限是「Muse 角色」：`memory_search`、`memory_save`、`memory_delete`、`list_muses`、`post_to_room`、`delegate_to_muse`，以及該 Muse 自己的唯讀狀態工具（`get_setup_status`、`list_side_chats`、`get_delivery_status`、`get_delivery_breaker`）。不含配對、設定連結與斷路器重設，這些改在網頁上操作；也不含 `send_line_*`。
+- 中樞的 Muse 同樣有一個專屬 token 與 `/mcp/hub`。原本的 `/mcp` 與 `MCP_ADMIN_TOKEN`、`MCP_TOKEN`、`MCP_RECOVERY_TOKEN` 維持 v2 行為不變（含 LINE 工具）；這三個是 Worker Secrets，不與任何 Muse 專屬 token 相同。
+- 網頁的 Muse 頁可**重新產生**（舊的立即失效）或**撤銷**某個 Muse 的 token。移除 Muse 時一併作廢。
+- 工具呼叫的來源以 token 所屬的 Muse 為準，用於記憶的來源欄、委派的發出者與 `post_to_room` 的署名。
 
 #### SDK token：每個帳號各自一個（2026-12-30 查證後定版）
 
@@ -808,7 +817,7 @@ delegate_to_muse { to: string, task: string }      // admin 限定；task 1–40
 | `GET /v1/app/login`、`/callback`、`POST /v1/app/logout` | Google 登入與登出 |
 | `GET /v1/app/ws` | WebSocket：訊息、串流片段、Muse 狀態 |
 | `GET/POST/PATCH/DELETE /v1/app/rooms…`、`/messages…`、`/muses…`、`/memory…` | 聊天室、訊息、Muse 管理、記憶庫的 JSON API |
-| `POST /mcp/{id}` | 該 Muse 的連接器；上游工具作用在該 Muse，記憶、委派、聊天室工具轉到中樞 |
+| `POST /mcp/{id}` | 該 Muse 的連接器，以該 Muse 專屬的 token 驗證；狀態工具作用在該 Muse，記憶、委派、聊天室工具轉到中樞 |
 | `POST /mcp` | 不變，等同中樞 |
 
 ### 16.8 資料模型（中樞新增）
@@ -819,6 +828,7 @@ CREATE TABLE app_muses (
   name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
   note       TEXT,                                -- 分工說明
   color      TEXT NOT NULL,
+  mcp_token_hash TEXT,                            -- 該 Muse 專屬 MCP token 的 SHA-256；NULL 表示已撤銷
   created_at INTEGER NOT NULL
 );
 
@@ -906,7 +916,8 @@ CREATE TABLE app_memory (
 - [ ] 2 MiB 內的圖片能讓 Muse 看到並回答；超過時在送出前被擋下
 - [ ] 記憶庫的新增、編輯、刪除、搜尋正常；超過筆數上限時拒絕
 - [ ] 任一 Muse 的 `memory_save` 寫入後，網頁與另一個 Muse 的 `memory_search` 都查得到，來源欄正確
-- [ ] read 角色呼叫 `memory_*`、`post_to_room`、`delegate_to_muse` 被拒絕
+- [ ] 每個 Muse 的 MCP token 只能用在自己的 `/mcp/{id}`；用在其他 Muse 的路徑或 `/mcp` 回 401；重新產生後舊 token 立即失效
+- [ ] Muse 專屬 token 無法呼叫配對、設定連結、斷路器重設與 `send_line_*`；`/mcp` 的 read 角色呼叫 `memory_*`、`post_to_room`、`delegate_to_muse` 被拒絕
 - [ ] `delegate_to_muse` 的結果回到發出委派的 side chat；被委派的工作再委派時被拒絕
 - [ ] 移除 Muse 後其名稱不可再指派，配對與憑證已清除
 - [ ] 第 15.2 節（LINE）全部項目行為不變
