@@ -35,6 +35,7 @@ v3 草案（2026-12-30，尚未實作；內容集中在第 16 節，確認後才
 | 20 | 以 `@名稱` 指派工作，回答署名；可一次指派多個（Phase 12） | 要能指定哪個 Muse 做事並看出是誰回報 |
 | 21 | 共用記憶庫：只存擁有者明確要求記住的事項，所有 Muse 經 MCP 工具讀寫同一份（Phase 13） | 各帳號的記憶彼此不通 |
 | 22 | Muse 之間委派工作（Phase 14） | 分工不同的 Muse 需要互相交辦子任務 |
+| 23 | 每個 Muse 帳號使用該帳號自己簽發的 SDK token，在瀏覽器設定頁輸入，不共用 `MUSE_SDK_TOKEN`（第 16.2 節） | Gadget SDK Token 條款：token 屬於個人，只能用於自己的 Muse 帳號，不得用來存取其他帳號 |
 
 ## 1. 文件目的與使用方式
 
@@ -740,6 +741,21 @@ flowchart LR
 - 每個 Muse 帳號各自在 Muse 中新增連接器，URL 為 `/mcp/{id}`，`id` 由 `/muse` 顯示。原本的 `/mcp` 等同中樞。token 沿用同一組 admin / read / recovery【待確認：是否每個 Muse 各用一個 token】。
 - `MUSE_NODE_ID`、`MUSE_REFRESH_TOKEN` 這組以 Secrets 帶入的配對只套用在中樞。
 
+#### SDK token：每個帳號各自一個（2026-12-30 查證後定版）
+
+依據 [Gadget SDK Token 條款](https://gadgets.muse.ai/sdk-terms)與 SDK 文件：
+
+- 條款第 1、3 條：token 供「你自己的 Muse 帳號」個人、非商業使用；不得用 token 存取自己以外的 Muse 帳號。token 在 gadgets.muse.ai 的帳號設定中簽發，屬於簽發的那個帳號。
+- SDK 文件：Muse 只在配對當下記錄 gadget 的 SDK token；token 被撤銷後，用它配對的 gadget 就無法連線。
+
+因此：
+
+- Worker Secret `MUSE_SDK_TOKEN` 只屬於中樞的 Muse 帳號，不給其他 Muse 使用。
+- 新增 Muse 時，擁有者先用**該帳號**登入 gadgets.muse.ai 簽發 token，再在瀏覽器設定頁的第一步輸入。token 不經 LINE 傳送，也不新增 Secret。
+- token 連同該 Muse 的 node ID 與 refresh token 一起存進該 Muse 的 Durable Object，以 `CREDENTIAL_ENCRYPTION_KEY` 加密（上游的裝置紀錄本來就含 `sdkToken` 欄位）；之後的 token 更新使用這個保存值。
+- 撤銷某個帳號的 token 只影響該 Muse；換 token 需對該 Muse 重新配對。
+- 這三個帳號必須都是擁有者本人的帳號。若其中有他人的帳號，條款另有要求（事先告知對方此裝置如何處理其資料，且不得留存其對話），本設計的共用記憶與委派不適用。
+
 ### 16.3 `@名稱` 指派
 
 - 判定位置：1 對 1 是訊息開頭；群組是移除官方帳號提及之後的開頭（因此群組寫法是 `@官方帳號 @研究 …`，或回覆官方帳號訊息時寫 `@研究 …`）。開頭連續的 `@名稱` 都算指派對象，最多 3 個；之後的文字是工作內容。
@@ -845,8 +861,8 @@ CREATE TABLE line_memory (
 
 | Phase | 工作 | 完成條件 |
 |---|---|---|
-| 11.0 協定驗證 | 用同一個 `MUSE_SDK_TOKEN` 為第二個帳號配對；兩個 Durable Object 同時各開一條 Muse Link | 兩個帳號都能收發，互不影響。不成立則第 16.1 節須重新設計 |
-| 11. 多 Muse 地基 | 登錄表、`muse:{id}` Durable Object、中樞介面、`/muse` 指令、`/mcp/{id}`、設定連結帶 `id` | `/muse add` 後第二個 Muse 完成配對；`/muse use` 切換後訊息進該帳號的 side chat，回答經中樞送回 LINE |
+| 11.0 協定驗證 | 第二個帳號用自己的 SDK token 配對；兩個 Durable Object 同時各開一條 Muse Link | 兩個帳號都能收發，互不影響。不成立則第 16.1 節須重新設計 |
+| 11. 多 Muse 地基 | 登錄表、`muse:{id}` Durable Object、中樞介面、`/muse` 指令、`/mcp/{id}`、設定連結帶 `id`、設定頁輸入該帳號的 SDK token | `/muse add` 後第二個 Muse 完成配對；`/muse use` 切換後訊息進該帳號的 side chat，回答經中樞送回 LINE |
 | 12. `@` 指派 | `@名稱` 解析、署名、多對象展開與 `replyToken` 分配 | `@研究 @寫作 …` 兩個回答都能收到且各自署名，不消耗 Push |
 | 13. 共用記憶 | `line_memory`、三個指令、三個工具、首次說明 | 在 A 記住的事項，B 被問到時能查到並據以回答 |
 | 14. 委派 | `list_muses`、`delegate_to_muse`、回報、防循環 | A 委派 B 後，A 的 side chat 收到 B 的回報 |
@@ -854,6 +870,7 @@ CREATE TABLE line_memory (
 ### 16.10 驗收清單
 
 - [ ] 第二、第三個 Muse 帳號以 `/muse add` 完成配對，`/muse` 列出三者且狀態正確
+- [ ] 新增的 Muse 使用設定頁輸入的 SDK token 配對與更新，不讀取 `MUSE_SDK_TOKEN`；格式不符的 token 被設定頁拒絕
 - [ ] 只有一個 Muse 時，第 15.2 節全部項目行為不變、回答不署名
 - [ ] `@名稱 …` 進入該 Muse 的 side chat，回答開頭為 `【名稱】`；無 `@` 時進預設 Muse
 - [ ] 比對不到的 `@xxx` 整則交給預設 Muse，不報錯
