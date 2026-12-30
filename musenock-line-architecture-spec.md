@@ -1,4 +1,4 @@
-# MuseKnock LINE 架構設計文件（v2 修訂草案）
+# MuseKnock LINE 架構設計文件（v2 定版；v3 多 Muse 草案見第 16 節）
 
 以 MuseKnock 為底座 fork，在其 inbound 之上新增「等待 Muse 回答並回傳 LINE」的回覆層、主動通知用的 MCP 發送工具、指令路由器與群組白名單，達成 LINE 與 Muse side chat 的雙向對話、群組連動與主動通知。本文件是實作規格：先讀第 0～2 節確認範圍與定版決策，再照第 13 節的檔案異動地圖與第 14 節的實作順序逐項完成，最後用第 15 節逐項驗收。
 
@@ -26,6 +26,15 @@ v1 原文保存在 `musenock-line-architecture-spec.v1.md`。v2 依據實際閱�
 | 16 | 回答引用原提問（`quoteToken`）：群組一律引用；1 對 1 只在延後送達時引用（Phase 8） | 群組訊息多時看不出 Muse 在回誰；延後送達的回答與原問題之間可能隔了其他訊息 |
 | 17 | 群組中回覆官方帳號的訊息即視同 `@Muse`；群組觸發時附上最近的前文給 Muse（Phase 9）。放寬「不存對話全文」：已許可群組的文字訊息短期暫存 15 分鐘 | 不 `@` 就無法追問；Muse 看不到「上面說的」是什麼 |
 | 18 | 已許可群組中的文件類檔案永久保存到 Cloudflare R2，記錄上傳者與時間；新增 `/files`、`/delfile`、MCP 工具 `list_line_files`、下載路由與 side chat 通知（Phase 10） | 群組裡的簡報、PDF、試算表會在 LINE 過期，事後找不到 |
+
+v3 草案（2026-12-30，尚未實作；內容集中在第 16 節，確認後才動程式）：
+
+| # | 修訂 | 原因 |
+|---|---|---|
+| 19 | 多個 Muse 帳號：每個帳號一個 Durable Object，由原本的 `personal` 當中樞（Phase 11） | 擁有者有 3 個分工不同的 Muse 帳號，要在同一個 LINE 入口一起管理 |
+| 20 | 以 `@名稱` 指派工作，回答署名；可一次指派多個（Phase 12） | 要能指定哪個 Muse 做事並看出是誰回報 |
+| 21 | 共用記憶庫：只存擁有者明確要求記住的事項，所有 Muse 經 MCP 工具讀寫同一份（Phase 13） | 各帳號的記憶彼此不通 |
+| 22 | Muse 之間委派工作（Phase 14） | 分工不同的 Muse 需要互相交辦子任務 |
 
 ## 1. 文件目的與使用方式
 
@@ -624,6 +633,7 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 | 8. 引用原提問 | `quoteToken` 收存、群組回答與延後回答引用、引用被拒時重送 | 群組回答顯示引用的提問；1 對 1 取回的回答引用原問題 |
 | 9. 群組回覆觸發與前文 | `line_bot_messages`、`line_group_context`、`quotedMessageId` 判定、前文附加 | 回覆官方帳號訊息不 `@` 也會回答；問「上面那個」時 Muse 能依前文回答 |
 | 10. 群組檔案保存 | R2 bucket、`line_files`、下載路由、`/files`、`/delfile`、`list_line_files`、side chat 通知 | 群組傳 pptx／pdf／xlsx 後能用 `/files` 下載，紀錄上傳者與時間 |
+| 11～14. 多 Muse、`@` 指派、共用記憶、委派（v3 草案） | 見第 16.9 節 | 見第 16.10 節 |
 
 ## 15. 部署與驗收
 
@@ -681,3 +691,180 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 - [x] `/delfile <編號>` 刪除後 `/files` 不再列出，舊連結回 404；連結 10 分鐘後失效（實機回報通過；10 分鐘失效為單元測試）
 - [x] `list_line_files` 依群組標籤與關鍵字列出檔案並附下載連結（實機回報通過；關鍵字與群組篩選為整合測試）
 - [x] 每筆檔案紀錄都顯示來源群組；群組被取消許可或移出後，`/files` 仍顯示原群組名稱（實機（顯示群組）；取消許可後保留名稱為單元測試）
+
+## 16. 多 Muse、`@` 指派與共用記憶（v3 草案）
+
+本節是提案，尚未實作。標示【待確認】的項目確認後移除標記即成定版。第 1～15 節的行為在只有一個 Muse 時完全不變。
+
+前提（2026-12-30 與擁有者確認）：3 個 Muse 帳號、分工不同；記憶庫只存擁有者明確要求記住的事項。
+
+### 16.1 架構：中樞與 Muse
+
+- 每個 Muse 帳號一個 `Inbox` Durable Object，沿用同一個類別。原本的 `personal` 是**中樞**，同時也是第一個 Muse；新增的 Muse 用名稱 `muse:{id}`（`id` 為建立時產生的隨機值，改名不影響）。
+- **每個 Muse 的 Durable Object 各自持有**：配對與加密憑證、投遞佇列、斷路器、side chat 清單、`line_bindings`（每個 LINE 聊天在這個 Muse 用哪個 side chat）、`line_guided_chats`。這些表本來就在各自的 SQLite 裡，不改結構。
+- **只有中樞持有**：LINE 的一切對外狀態，也就是白名單、Push 計數與佇列、`replyToken`、待取回回答、官方帳號訊息 ID、群組前文、頻率計數、檔案紀錄，加上 Muse 登錄表與記憶庫。
+- 其他 Muse 等到回答後，不自己呼叫 LINE，而是把回答交回中樞發送。這維持第 10.4 節「不得有繞過計數器的發送路徑」。投遞前的白名單複查、`replyToken` 取用、「回答較長」通知也都經中樞。
+- 各 Muse 有自己的佇列，可同時工作；第 8.1 節「同一 side chat 逐則處理」改為以每個 Muse 為單位。
+- 非 LINE 的來源（自訂 webhook、GitHub、Bluesky 等）與排程輪詢只進中樞的 Muse，行為不變。
+- Muse 上限 5 個【待確認】。
+
+```mermaid
+flowchart LR
+    U[LINE] -->|Webhook| W[Worker]
+    W -->|路由：解析 @名稱| H[中樞 Durable Object<br/>LINE 狀態 / 登錄表 / 記憶庫]
+    H -->|排入各自佇列| A[Muse 研究]
+    H --> B[Muse 寫作]
+    H --> C[Muse 程式]
+    A & B & C -->|回答交回中樞| H
+    H -->|Reply / Push| U
+    A & B & C -.->|MCP：記憶庫、委派| H
+```
+
+### 16.2 新增與管理 Muse
+
+指令僅擁有者可用，且**只在 1 對 1 中有效**（回覆含設定連結，不能出現在群組）：
+
+| 指令 | 行為 |
+|---|---|
+| `/muse` | 列出已登錄的 Muse：名稱、分工說明、是否已配對、斷路器狀態、是否為此聊天的預設；附 Quick Reply 切換預設 |
+| `/muse add <名稱> <side chat URL> [分工說明]` | 建立新的 Muse，回覆一條 10 分鐘內有效、一次性的瀏覽器設定連結（沿用上游流程）。擁有者在瀏覽器登入該 Muse 帳號完成配對，該 side chat 即成為這個 Muse 的預設目的地 |
+| `/muse rename <舊名稱> <新名稱>` | 改名。中樞的 Muse 初始名稱為 `主要`【待確認】 |
+| `/muse note <名稱> <分工說明>` | 設定分工說明（100 字內），顯示在 `/muse` 與 `list_muses` |
+| `/muse use <名稱>` | 設定「目前所在聊天」的預設 Muse；群組中也可使用 |
+| `/muse remove <名稱>` | 移除一個 Muse：清除其配對、憑證與佇列。中樞的 Muse 不能移除 |
+
+- 名稱規則：1～12 字，文字或數字，不含空白與 `@`，不分大小寫且不可重複；不可與指令或「取回回答」相同。
+- `/chat` 的對象改為「目前聊天的預設 Muse」；`/chat @名稱 …` 可指定其他 Muse。
+- `/status` 增列每個 Muse 的配對與斷路器狀態。
+- 瀏覽器設定與設定頁的連結帶有 Muse 的 `id`，Worker 據此找到對應的 Durable Object。
+- 每個 Muse 帳號各自在 Muse 中新增連接器，URL 為 `/mcp/{id}`，`id` 由 `/muse` 顯示。原本的 `/mcp` 等同中樞。token 沿用同一組 admin / read / recovery【待確認：是否每個 Muse 各用一個 token】。
+- `MUSE_NODE_ID`、`MUSE_REFRESH_TOKEN` 這組以 Secrets 帶入的配對只套用在中樞。
+
+### 16.3 `@名稱` 指派
+
+- 判定位置：1 對 1 是訊息開頭；群組是移除官方帳號提及之後的開頭（因此群組寫法是 `@官方帳號 @研究 …`，或回覆官方帳號訊息時寫 `@研究 …`）。開頭連續的 `@名稱` 都算指派對象，最多 3 個；之後的文字是工作內容。
+- `@名稱` 是純文字比對登錄表，不是 LINE 的提及功能。比對不到的 `@xxx` 視為一般文字，整則交給預設 Muse。
+- 沒有 `@名稱`：交給該聊天的預設 Muse（`/muse use` 設定；未設定時為中樞的 Muse）。
+- 轉交給 Muse 的文字移除開頭的 `@名稱`，其餘格式照第 7.2 節。
+- **署名**：登錄表有 2 個以上的 Muse 時，每則回答的第一個文字 message 開頭加一行 `【名稱】`；「回答較長」通知同樣署名。只有 1 個 Muse 時不加。
+- **一則訊息指派多個 Muse**：每個對象各自一筆投遞（事件鍵為 `{webhookEventId}#{id}`）。`replyToken` 只有一個：
+  - 最先完成的回答用 Reply 送出；此時還有其他 Muse 在寫，就附「取回回答」按鈕。
+  - 其餘回答完成後存入 `line_pending_answers`，由「取回回答」依完成順序取回，不 Push。
+  - 到 45 秒時 `replyToken` 還沒用掉，照第 8.1 節送一次「回答較長」通知，所有未完成的回答都轉為待取回。
+- 群組頻率限制以 LINE 訊息計，不以指派的 Muse 數計。
+- 圖片與位置訊息無法帶 `@名稱`，一律交給預設 Muse。
+- 指派的 Muse 尚未配對或斷路器已開：以 Reply 回「{名稱} 目前無法接收工作」，不排入佇列。
+
+### 16.4 共用記憶庫
+
+- 存放在中樞的 SQLite（`line_memory`），不另設資料庫。只存擁有者明確要求記住的事項；工作結果不會自動寫入。
+- 每筆 500 字內、最多 300 筆【待確認】；滿了就拒絕新增並請擁有者先刪除。永久保存，直到刪除。
+- 搜尋是關鍵字比對（以空白分隔的每個詞都要出現，不分大小寫），新到舊；不做語意搜尋。筆數少時 `memory_search` 不帶關鍵字會回傳全部。
+- 擁有者指令（Worker 直接處理，不經 Muse）：
+
+| 指令 | 行為 |
+|---|---|
+| `/remember <內容>` | 新增一筆，回覆編號 |
+| `/memory [關鍵字]` | 列出記憶，最多 10 筆，顯示編號、內容開頭、來源與日期 |
+| `/forget <編號>` | 刪除一筆 |
+
+- MCP 工具（三者皆 admin 限定；每個 Muse 都連到同一份）：
+
+```ts
+memory_search { query?: string, limit?: number }   // 1–30，預設 10；回傳編號、內容、來源、日期
+memory_save   { text: string }                     // 只在使用者明確要求記住時呼叫
+memory_delete { id: number }                       // 只在使用者明確要求忘記時呼叫
+```
+
+- 每筆記錄來源：`owner`（指令）或呼叫工具的 Muse 名稱（由連接器路徑 `/mcp/{id}` 得知）。
+- 讓 Muse 知道記憶庫存在：併入第 8.5 節的首次說明，告訴 Muse「工作可能與使用者的偏好或既定事項有關時，先呼叫 `memory_search`；只有使用者明確說要記住才呼叫 `memory_save`」。Worker 不自動把記憶附在訊息前面【待確認：是否要自動附上】。
+- 隱私：記憶內容會提供給所有已登錄的 Muse 帳號。
+
+### 16.5 Muse 之間的委派（Phase 14）
+
+```ts
+list_muses       {}                              // 唯讀：名稱、分工說明、是否可用；不含任何 ID
+delegate_to_muse { to: string, task: string }    // admin 限定；task 1–4000 字
+```
+
+- 非同步：工具立即回傳「已交辦」。中樞把工作排入對象 Muse 的佇列，轉交格式 `[MuseKnock 委派，來自 {名稱}]\n{task}`。
+- 對象回答完成後，中樞把結果以 `[MuseKnock] {名稱} 回報：\n{回答}` 送回**發出委派的那個 side chat**，並等待其回答（視同一則新訊息）。結果不直接送 LINE；要不要告訴擁有者由發出委派的 Muse 決定（用 `send_line_message`）。
+- 防止循環：委派來的工作不能再委派（對象在處理期間呼叫 `delegate_to_muse` 會被拒絕）；每個 Muse 每小時最多發出 10 次委派【待確認】；不能委派給自己。
+- 對象逾 300 秒未完成：回報「未完成」與已收到的部分。
+
+### 16.6 路由與工具異動
+
+| 路由 | 異動 |
+|---|---|
+| `POST /mcp/{id}` | 新增。該 Muse 的連接器；上游工具（設定狀態、side chat、斷路器）作用在該 Muse，LINE 與記憶工具一律轉到中樞 |
+| `POST /mcp` | 不變，等同中樞 |
+| `/v1/setup/*` | 連結與 cookie 帶 Muse 的 `id`；沒有 `id` 時為中樞 |
+
+`send_line_*`、`list_line_targets`、`list_line_files` 所有 Muse 都能用；主動通知在有 2 個以上 Muse 時同樣署名。
+
+### 16.7 資料模型（中樞新增三張表）
+
+```sql
+CREATE TABLE line_muses (
+  id         TEXT PRIMARY KEY,                    -- 'hub' 或隨機值；Durable Object 名稱為 personal / muse:{id}
+  name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  note       TEXT,                                -- 分工說明
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE line_chat_muse (                     -- 每個 LINE 聊天的預設 Muse
+  line_id TEXT PRIMARY KEY,
+  muse_id TEXT NOT NULL
+);
+
+CREATE TABLE line_memory (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,   -- /memory 顯示的編號
+  text       TEXT NOT NULL,
+  saved_by   TEXT NOT NULL,                       -- 'owner' 或 Muse 名稱
+  created_at INTEGER NOT NULL
+);
+```
+
+`line_delivery_state` 與 `line_pending_answers` 的鍵改用 `{webhookEventId}#{id}` 形式的事件鍵（單一 Muse 時仍是原本的 `webhookEventId`），並各加一欄 `muse_id`。離開群組與 `/disallow-group` 時一併清除 `line_chat_muse` 中該群組的紀錄，並通知各 Muse 清除其 `line_bindings`。
+
+### 16.8 檔案異動
+
+| 檔案 | 異動 |
+|---|---|
+| `src/webhook.ts` | `inbox(env)` 之外新增 `museInbox(env, id)` |
+| `src/inbox.ts` | 接線：LINE 狀態的存取改經一個介面，中樞用本地實作，其他 Muse 用對中樞的 RPC |
+| `src/index.ts` | `/mcp/{id}`；設定路由依 `id` 選 Durable Object |
+| `src/mcp.ts` | 註冊記憶與委派工具 |
+| `src/line/inbound.ts`、`commands.ts` | `@名稱` 解析；`/muse`、`/remember`、`/memory`、`/forget` |
+| 新增 `src/line/muses.ts` | 登錄表、名稱解析、指派展開、署名 |
+| 新增 `src/line/hub.ts` | 中樞介面與其 RPC 包裝；把第 13 節指出仍留在 `inbox.ts` 的 LINE 投遞邏輯移入 |
+| 新增 `src/line/memory.ts` | 記憶庫的儲存、搜尋與指令文字 |
+| 新增 `src/line/delegate.ts` | 委派與回報 |
+
+### 16.9 實作順序
+
+| Phase | 工作 | 完成條件 |
+|---|---|---|
+| 11.0 協定驗證 | 用同一個 `MUSE_SDK_TOKEN` 為第二個帳號配對；兩個 Durable Object 同時各開一條 Muse Link | 兩個帳號都能收發，互不影響。不成立則第 16.1 節須重新設計 |
+| 11. 多 Muse 地基 | 登錄表、`muse:{id}` Durable Object、中樞介面、`/muse` 指令、`/mcp/{id}`、設定連結帶 `id` | `/muse add` 後第二個 Muse 完成配對；`/muse use` 切換後訊息進該帳號的 side chat，回答經中樞送回 LINE |
+| 12. `@` 指派 | `@名稱` 解析、署名、多對象展開與 `replyToken` 分配 | `@研究 @寫作 …` 兩個回答都能收到且各自署名，不消耗 Push |
+| 13. 共用記憶 | `line_memory`、三個指令、三個工具、首次說明 | 在 A 記住的事項，B 被問到時能查到並據以回答 |
+| 14. 委派 | `list_muses`、`delegate_to_muse`、回報、防循環 | A 委派 B 後，A 的 side chat 收到 B 的回報 |
+
+### 16.10 驗收清單
+
+- [ ] 第二、第三個 Muse 帳號以 `/muse add` 完成配對，`/muse` 列出三者且狀態正確
+- [ ] 只有一個 Muse 時，第 15.2 節全部項目行為不變、回答不署名
+- [ ] `@名稱 …` 進入該 Muse 的 side chat，回答開頭為 `【名稱】`；無 `@` 時進預設 Muse
+- [ ] 比對不到的 `@xxx` 整則交給預設 Muse，不報錯
+- [ ] 一則訊息指派兩個 Muse：先完成的走 Reply 並附「取回回答」，後完成的可取回，Push 計數不變
+- [ ] 兩個 Muse 同時處理各自的工作，互不等待
+- [ ] 非中樞 Muse 的回答、Push 計數與尾標都由中樞產生，`[Push N/180]` 的 `N` 跨 Muse 連續
+- [ ] 群組中 `@官方帳號 @名稱 …` 正確指派；頻率限制以訊息數計
+- [ ] `/muse` 系列指令在群組中不回覆設定連結；非擁有者無回應
+- [ ] `/muse remove` 後該名稱不再可指派，其配對與憑證已清除
+- [ ] `/remember`、`/memory`、`/forget` 正常；超過筆數上限時拒絕
+- [ ] 任一 Muse 的 `memory_save` 寫入後，另一個 Muse 的 `memory_search` 查得到，來源欄正確
+- [ ] read 角色呼叫 `memory_*`、`delegate_to_muse` 被拒絕
+- [ ] `delegate_to_muse` 的結果回到發出委派的 side chat；被委派的工作再委派時被拒絕
+- [ ] 指派給未配對或斷路器已開的 Muse 時，以 Reply 告知且不排入佇列
