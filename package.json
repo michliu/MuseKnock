@@ -10,7 +10,8 @@
     "setup": "tsx scripts/setup.ts",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy --minify",
-    "check": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
+    "check": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && tsc -p tsconfig.web.json",
+    "build:web": "tsx scripts/build-web.ts",
     "test": "tsx --test tests/*.test.*",
     "deploy:local": "wrangler deploy --minify --secrets-file .dev.vars",
     "pair": "tsx scripts/pair.ts"

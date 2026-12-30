@@ -1,10 +1,11 @@
 import type { Handler } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { identifier } from './identifiers.ts'
+import type { AppBindings } from './app/auth.ts'
 import type { Inbox, MuseBindings } from './inbox.ts'
 
 export type WorkerEnv = {
-  Bindings: MuseBindings & {
+  Bindings: MuseBindings & AppBindings & {
     INBOX: DurableObjectNamespace<Inbox>
     HOOK_TOKEN?: string
     MCP_TOKEN?: string

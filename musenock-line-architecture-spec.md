@@ -635,7 +635,7 @@ CREATE TABLE line_group_hits (      -- 群組頻率限制計數（第 7.4 節）
 | 8. 引用原提問 | `quoteToken` 收存、群組回答與延後回答引用、引用被拒時重送 | 群組回答顯示引用的提問；1 對 1 取回的回答引用原問題 |
 | 9. 群組回覆觸發與前文 | `line_bot_messages`、`line_group_context`、`quotedMessageId` 判定、前文附加 | 回覆官方帳號訊息不 `@` 也會回答；問「上面那個」時 Muse 能依前文回答 |
 | 10. 群組檔案保存 | R2 bucket、`line_files`、下載路由、`/files`、`/delfile`、`list_line_files`、side chat 通知 | 群組傳 pptx／pdf／xlsx 後能用 `/files` 下載，紀錄上傳者與時間 |
-| 11～14. 網頁聊天室、多 Muse、共用記憶、委派（v3 草案） | 見第 16.10 節 | 見第 16.11 節 |
+| 11～14. 網頁聊天室、多 Muse、共用記憶、委派（v3；Phase 11 已實作） | 見第 16.10 節 | 見第 16.12 節 |
 
 ## 15. 部署與驗收
 
@@ -902,13 +902,23 @@ CREATE TABLE app_memory (
 | 13. 共用記憶 | `app_memory`、記憶庫頁、「記住這則」、三個工具、首次說明 | 在 A 記住的事項，B 被問到時能查到並據以回答 |
 | 14. 主動發言與委派 | `list_muses`、`post_to_room`、`delegate_to_muse`、防循環 | A 委派 B 後，A 的 side chat 收到 B 的回報，聊天室看得到這組紀錄 |
 
-### 16.11 驗收清單
+### 16.11 Phase 11 實作方式（2026-12-30）
 
-- [ ] 以擁有者的 Google 帳號可登入；其他 Google 帳號回 403 且不建立工作階段；未登入時 `/v1/app/*` 回 401、`/app` 轉到登入
-- [ ] `state` 或 `nonce` 不符、授權碼重放時登入失敗；登出後 cookie 失效；未設定登入變數時回 404
-- [ ] 手機寬度下側欄收合、輸入列不被鍵盤遮住；電腦寬度下雙欄
-- [ ] 送出訊息後，Muse 的回答逐段出現，完成後狀態為「完成」；重新整理後訊息仍在
-- [ ] 回答逾 300 秒標為「未完成」並保留已收到的部分；需要核准時顯示提示
+- 已完成：Google 登入與工作階段、`app_sessions`／`app_rooms`／`app_messages`、JSON API、WebSocket、聊天室頁面（`web/`，以 esbuild 打包到 `web/dist`，不使用前端框架）、經中樞的 Muse 來回對話與即時串流。只有一個 Muse，畫面上稱為「主要」。
+- 聊天室訊息以來源 `app` 進上游的投遞佇列，目的地是設定頁選定的 active side chat；聊天室各自綁定 side chat 留待 Phase 12。因此沿用上游的限制：每分鐘最多收 10 則、每分鐘最多投遞 3 則，且與 LINE、webhook 共用同一個佇列，逐則處理。被擋下的訊息會在回答泡泡中說明原因。
+- 串流：`converse` 新增 `onAnswer` 回呼；中樞最多每 150 毫秒向網頁送一次目前的完整回答，每 2 秒寫一次資料庫。網頁斷線重連後會重新讀取該聊天室。
+- 頁面在登入前不提供任何檔案：`/app` 由 Worker 先檢查工作階段，再轉給靜態資產。
+- ID token 直接取自 Google 的 token 端點（TLS），依 OpenID Connect Core 3.1.3.7 不另驗簽章，但逐項檢查 `iss`、`aud`、`exp`、`nonce`、`email_verified`、`email`。
+- 尚未實作，留待後續：圖片附件、「需要到 Muse 中核准」提示、「記住這則」（Phase 13）、`@名稱` 與多 Muse（Phase 12）。
+- 部署前的設定：在 Google Cloud Console 建立「網頁應用程式」OAuth 用戶端，重新導向 URI 為 `https://{Worker 網域}/v1/app/callback`；設定 `GOOGLE_CLIENT_ID`、`APP_OWNER_EMAIL`（變數）與 `GOOGLE_CLIENT_SECRET`（Secret）。`wrangler deploy` 會先執行 `npm run build:web`。
+
+### 16.12 驗收清單
+
+- [ ] 以擁有者的 Google 帳號可登入；其他 Google 帳號回 403 且不建立工作階段；未登入時 `/v1/app/*` 回 401、`/app` 轉到登入（僅整合測試，Google 端為模擬；實機未驗證）
+- [ ] `state` 或 `nonce` 不符、授權碼重放時登入失敗；登出後 cookie 失效；未設定登入變數時回 404（僅整合測試）
+- [ ] 手機寬度下側欄收合、輸入列不被鍵盤遮住；電腦寬度下雙欄（本機瀏覽器以假資料檢視過 1280 與 390 寬；鍵盤遮擋需實機驗證）
+- [ ] 送出訊息後，Muse 的回答逐段出現，完成後狀態為「完成」；重新整理後訊息仍在（僅整合測試，Muse 連線為模擬；實機未驗證）
+- [ ] 回答逾 300 秒標為「未完成」並保留已收到的部分；需要核准時顯示提示（逾時已實作、未實測；核准提示尚未實作）
 - [ ] 第二、第三個 Muse 以各自的 SDK token 完成配對；格式不符的 token 被拒絕；新增的 Muse 不讀取 `MUSE_SDK_TOKEN`
 - [ ] `@名稱` 進入該 Muse 的 side chat；無 `@` 進預設 Muse；`@all` 全部都收到
 - [ ] 兩個 Muse 同時處理各自的工作，互不等待

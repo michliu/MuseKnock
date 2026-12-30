@@ -1,0 +1,9 @@
+{
+  "name": "MuseKnock 聊天室",
+  "short_name": "MuseKnock",
+  "start_url": "/app/",
+  "scope": "/app/",
+  "display": "standalone",
+  "background_color": "#f3f4f7",
+  "theme_color": "#ffffff"
+}

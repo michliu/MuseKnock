@@ -34,6 +34,8 @@ export type ConverseOptions = {
   /** Called once, without waiting, when the answer is still unfinished at `slowAt` (epoch ms). */
   slowAt?: number
   onSlow?: () => void
+  /** Called with the answer so far each time it grows, for live display. */
+  onAnswer?: (answer: string) => void
   now?: () => number
 }
 
@@ -77,6 +79,7 @@ export async function converse(vm: Vm, nodeId: string, sessionId: string, option
       let sentAt: number | undefined
       let lastKeepalive = now()
       let slowFired = false
+      let shown = ''
       let pending: ReturnType<typeof read> | undefined
       const finish = (complete: boolean): Conversation => ({ outcome, answer: tracker.answer(), complete })
 
@@ -130,6 +133,13 @@ export async function converse(vm: Vm, nodeId: string, sessionId: string, option
             const raw = line.slice(0, newline).trim()
             line = line.slice(newline + 1)
             if (raw) tracker.push(raw, now())
+          }
+          if (options.onAnswer && sentAt !== undefined) {
+            const answer = tracker.answer()
+            if (answer !== shown) {
+              shown = answer
+              options.onAnswer(answer)
+            }
           }
           if (frame.ended) return finish(tracker.complete(Number.POSITIVE_INFINITY))
         } else if (frame.stream === postStream) {

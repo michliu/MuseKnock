@@ -28,6 +28,8 @@ import {
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
+import { AppState, hubMuse, type AppMessage } from './app/state.ts'
+import { appRelay, maxSockets, noAnswerNote, parseAppEnvelope, undeliveredNote, type AppEnvelope } from './app/chat.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
 
 export type MuseBindings = MuseDeviceBindings & LineBindings & {
@@ -72,6 +74,8 @@ export class Inbox extends DurableObject<MuseBindings> {
     this.device = bootstrap ?? null
     this.pairing = bootstrap === undefined ? activePairing : bootstrap && pairingFingerprint(bootstrap)
     this.queue = this.deliveryQueue()
+    // Pings from open chat room pages are answered without waking this object.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
     ctx.blockConcurrencyWhile(async () => {
       try {
         const saved = await this.credentials.initialize(this.pairing)
@@ -559,6 +563,162 @@ export class Inbox extends DurableObject<MuseBindings> {
     return this.lineState
   }
 
+  private appState?: AppState
+
+  private get app() {
+    this.appState ??= new AppState(this.ctx.storage.sql)
+    return this.appState
+  }
+
+  /** Sends one event to every open chat room page. */
+  private broadcast(event: object) {
+    const data = JSON.stringify(event)
+    for (const socket of this.ctx.getWebSockets()) {
+      try {
+        socket.send(data)
+      } catch {
+        // A socket that is closing is dropped by the runtime.
+      }
+    }
+  }
+
+  /** The chat room's WebSocket (spec 16.1). The Worker checks the session and Origin before forwarding. */
+  async fetch(request: Request): Promise<Response> {
+    if (new URL(request.url).pathname !== '/v1/app/ws' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket')
+      return new Response(null, { status: 404 })
+    const open = this.ctx.getWebSockets()
+    for (const socket of open.slice(0, Math.max(0, open.length - maxSockets + 1))) socket.close(1008, 'Too many connections')
+    const pair = new WebSocketPair()
+    this.ctx.acceptWebSocket(pair[1])
+    return new Response(null, { status: 101, webSocket: pair[0] })
+  }
+
+  webSocketMessage() {
+    // The page only listens; pings are answered without waking this object.
+  }
+
+  webSocketClose(socket: WebSocket) {
+    try {
+      socket.close()
+    } catch {
+      // Already closed.
+    }
+  }
+
+  /** Creates a web session for the owner's Google account; the first account to sign in is pinned (spec 16.2). */
+  async appLogin(sub: string) {
+    const kv = this.ctx.storage.kv
+    const pinned = kv.get<string>('app-owner-sub')
+    if (pinned !== undefined && pinned !== sub) return null
+    if (pinned === undefined) kv.put('app-owner-sub', sub)
+    const token = this.browserToken()
+    this.app.createSession(await this.browserHash(token), Date.now())
+    return token
+  }
+
+  async appSession(token: string) {
+    return /^[0-9a-f]{64}$/.test(token) && this.app.hasSession(await this.browserHash(token), Date.now())
+  }
+
+  async appLogout(token: string) {
+    if (!/^[0-9a-f]{64}$/.test(token)) return
+    this.app.deleteSession(await this.browserHash(token))
+    for (const socket of this.ctx.getWebSockets()) socket.close(1008, 'Signed out')
+  }
+
+  appRooms() {
+    return this.app.rooms(Date.now())
+  }
+
+  appCreateRoom(name: string) {
+    const room = this.app.createRoom(name, Date.now())
+    if (typeof room === 'object') this.broadcast({ type: 'rooms' })
+    return room
+  }
+
+  appDeleteRoom(id: number) {
+    const deleted = this.app.deleteRoom(id, Date.now())
+    if (deleted) this.broadcast({ type: 'rooms' })
+    return deleted
+  }
+
+  appMessages(roomId: number, before?: number) {
+    const now = Date.now()
+    return this.app.room(roomId, now) ? this.app.messages(roomId, now, before) : null
+  }
+
+  appDeleteMessage(id: number) {
+    const removed = this.app.deleteMessage(id)
+    if (removed) this.broadcast({ type: 'deleted', id, roomId: removed.roomId })
+  }
+
+  appClearRoom(roomId: number) {
+    if (!this.app.room(roomId, Date.now())) return false
+    this.app.clearRoom(roomId)
+    this.broadcast({ type: 'cleared', roomId })
+    return true
+  }
+
+  /** The owner's message: stored, shown on every open page, and queued for Muse with a placeholder answer. */
+  async appPost(roomId: number, text: string) {
+    const now = Date.now()
+    const app = this.app
+    const room = app.room(roomId, now)
+    if (!room) return null
+    const question = app.addMessage({ roomId, author: 'owner', replyTo: null, kind: 'text', status: 'done', text }, now)
+    let answer = app.addMessage({ roomId, author: hubMuse, replyTo: question.id, kind: 'answer', status: 'queued', text: '' }, now)
+    const envelope: AppEnvelope = { app: 1, roomId, answerId: answer.id, relay: appRelay(room.name, text) }
+    const receipt = await this.enqueue({ source: 'app', key: `app-${answer.id}`, type: 'message', text: JSON.stringify(envelope) })
+    if (!('state' in receipt) || receipt.state !== 'queued') {
+      const reason = 'limited' in receipt ? 'limited' : 'noDestination' in receipt ? 'no_chat' : 'state' in receipt ? 'paused' : 'not_ready'
+      answer = app.updateMessage(answer.id, { status: 'failed', text: undeliveredNote(reason) }, Date.now()) ?? answer
+    }
+    this.broadcast({ type: 'message', message: question })
+    this.broadcast({ type: 'message', message: answer })
+    return { question, answer }
+  }
+
+  /** Chat room delivery (spec 16.1): post to Muse, relay the answer to the open pages as it is written. */
+  private async deliverApp(device: MuseDevice, vm: Vm, event: Claim, envelope: AppEnvelope) {
+    const queue = this.queue
+    const app = this.app
+    const show = (message: AppMessage | null) => { if (message) this.broadcast({ type: 'message', message }) }
+    if (!app.message(envelope.answerId)) {
+      // The owner deleted the message while it waited: nothing is sent to Muse.
+      queue.finish(event.id, event.attempt, 'sent')
+      return
+    }
+    show(app.updateMessage(envelope.answerId, { status: 'working' }, Date.now()))
+    let finished = false
+    let saved = Date.now()
+    let sent = 0
+    const conversation = await converse(vm, device.nodeId, event.sessionId, {
+      message: envelope.relay,
+      answerTimeoutMs,
+      onPosted: (outcome) => {
+        finished = true
+        queue.finish(event.id, event.attempt, outcome)
+      },
+      onAnswer: (text) => {
+        const now = Date.now()
+        if (now - sent < 150) return
+        sent = now
+        this.broadcast({ type: 'delta', id: envelope.answerId, roomId: envelope.roomId, text })
+        // The database is written every 2 s, not on every fragment (spec 16.8).
+        if (now - saved >= 2_000) {
+          saved = now
+          app.updateMessage(envelope.answerId, { text }, now)
+        }
+      },
+    })
+    if (!finished) queue.finish(event.id, event.attempt, conversation.outcome)
+    const { answer, complete, outcome } = conversation
+    if (answer) show(app.updateMessage(envelope.answerId, { status: complete ? 'done' : 'incomplete', text: answer }, Date.now()))
+    else if (outcome === 'sent') show(app.updateMessage(envelope.answerId, { status: 'incomplete', text: noAnswerNote }, Date.now()))
+    // The queue may still retry a message that was not sent; the placeholder says so meanwhile.
+    else show(app.updateMessage(envelope.answerId, { status: 'failed', text: undeliveredNote(outcome === 'side_chat_missing' ? 'no_chat' : 'retry') }, Date.now()))
+  }
+
   private get outbound(): Outbound {
     return { env: this.env, state: this.line }
   }
@@ -566,6 +726,8 @@ export class Inbox extends DurableObject<MuseBindings> {
   private async deliver(device: MuseDevice, vm: Vm, event: Claim) {
     const envelope = event.source === 'line' ? parseEnvelope(event.text) : null
     if (envelope) return this.deliverLine(device, vm, event, envelope)
+    const appEnvelope = event.source === 'app' ? parseAppEnvelope(event.text) : null
+    if (appEnvelope) return this.deliverApp(device, vm, event, appEnvelope)
     const queue = this.queue
     const { attempt, sessionId, vmId: _vmId, ...notification } = event
     const message =

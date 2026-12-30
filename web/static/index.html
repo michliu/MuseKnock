@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#ffffff">
+<title>MuseKnock 聊天室</title>
+<link rel="manifest" href="/app/manifest.webmanifest">
+<link rel="stylesheet" href="/app/app.css">
+</head>
+<body>
+<div id="shell" class="shell">
+  <nav id="side" class="side" aria-label="主選單">
+    <div class="side-head">
+      <span class="brand">MuseKnock</span>
+      <button id="close-side" class="icon only-narrow" type="button" aria-label="關閉選單">✕</button>
+    </div>
+    <div class="group">
+      <div class="label">聊天室</div>
+      <div id="rooms" class="rooms"></div>
+      <form id="new-room" class="new-room">
+        <label class="sr" for="new-room-name">新聊天室名稱</label>
+        <input id="new-room-name" maxlength="30" placeholder="新聊天室名稱" autocomplete="off">
+        <button type="submit" class="ghost">新增</button>
+      </form>
+    </div>
+    <div class="group">
+      <div class="label">Muse</div>
+      <div class="muse"><span class="avatar" aria-hidden="true">M</span><span>主要</span></div>
+    </div>
+    <div class="side-foot">
+      <div id="me" class="me"></div>
+      <button id="logout" type="button" class="ghost">登出</button>
+    </div>
+  </nav>
+  <div id="scrim" class="scrim" hidden></div>
+  <main class="main">
+    <header class="head">
+      <button id="open-side" class="icon only-narrow" type="button" aria-label="開啟選單">☰</button>
+      <div class="head-text">
+        <h1 id="room-title"></h1>
+        <div id="status" class="status" role="status"></div>
+      </div>
+      <button id="room-menu" class="ghost" type="button">清空</button>
+      <button id="room-delete" class="ghost danger" type="button">刪除聊天室</button>
+    </header>
+    <div id="list" class="list" aria-live="polite"></div>
+    <form id="composer" class="composer">
+      <label class="sr" for="draft">訊息</label>
+      <textarea id="draft" rows="1" maxlength="8000" placeholder="輸入工作內容…" title="Enter 送出，Shift+Enter 換行"></textarea>
+      <button id="send" type="submit" class="primary">送出</button>
+    </form>
+  </main>
+</div>
+<script type="module" src="/app/app.js"></script>
+</body>
+</html>

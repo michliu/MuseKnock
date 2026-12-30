@@ -17,6 +17,7 @@ export async function startWorker(
         import { Inbox as ProductionInbox } from './src/inbox.ts'
         export class Inbox extends ProductionInbox {
           async fetch(request) {
+            if (new URL(request.url).pathname === '/v1/app/ws') return super.fetch(request)
             if (new URL(request.url).pathname === '/fail-credential-writes') {
               const put = this.credentials.put.bind(this.credentials)
               let failures = Number(await request.text())

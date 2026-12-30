@@ -19,6 +19,7 @@ import { wecom } from './providers/wecom.ts'
 import { x } from './providers/x.ts'
 import { customWebhook, inbox, type WorkerEnv } from './webhook.ts'
 import { contentDisposition } from './line/files.ts'
+import { api as webApp, page as webPage } from './app/api.ts'
 
 export { Inbox } from './inbox.ts'
 
@@ -232,6 +233,10 @@ mcp.use(
 )
 mcp.all('/', (c) => handleMcp(c.req.raw, inbox(c.env), c.get('role')))
 app.route('/mcp', mcp)
+
+// Web chat room (spec 16): API under /v1/app, the page under /app.
+app.route('/v1/app', webApp)
+app.route('/app', webPage)
 
 // Group file downloads (spec 7.5): a 10-minute token from /files or list_line_files. Every miss is a bare 404.
 app.get('/v1/files/:token', async (c) => {
